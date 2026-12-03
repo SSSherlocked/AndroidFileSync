@@ -22,6 +22,10 @@ This version brings in the changes from [Santosh7017/AndroidFileSync](https://gi
 - **Quitting never hangs**: closing the app no longer waits on adb when the phone or the network stopped answering, including on macOS 27.
 - **File names with international or special characters** download correctly.
 
+## 🔔 Updates
+
+- **The update check looks at this fork's releases**: it used to check the original project, whose version numbers are separate from this fork's. Clicking **Update** opens the release page to download the zip for your Mac.
+
 ---
 
 # AndroidFileSync v2.3.8

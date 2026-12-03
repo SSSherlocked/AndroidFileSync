@@ -47,7 +47,9 @@ class UpdateChecker: ObservableObject {
         objectWillChange.send()
     }
 
-    private let repoOwner = "Santosh7017"
+    /// This fork's releases. The original project (Santosh7017) numbers its
+    /// versions separately, so its releases must not be offered as updates.
+    private let repoOwner = "SSSherlocked"
     private let repoName = "AndroidFileSync"
 
     var currentVersion: String {
@@ -191,9 +193,9 @@ class UpdateChecker: ObservableObject {
         isUpdating = true
         updateStatusMessage = "Starting update..."
         
-        if isHomebrewInstall {
-            performHomebrewUpgrade()
-        } else if !dmgURL.isEmpty {
+        // No Homebrew branch: the `androidfilesync` cask installs the original
+        // project's app, which would replace this build.
+        if !dmgURL.isEmpty {
             performDMGAutoUpdate()
         } else {
             openReleasePage()
