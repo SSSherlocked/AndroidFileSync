@@ -859,8 +859,10 @@ class ADBManager {
             throw NSError(domain: "ADBError", code: -1, userInfo: [NSLocalizedDescriptionKey: "ADB not found"])
         }
         
-        // Single `find` call: print size and relative path for every file
-        let cmd = "find '\(path)' -type f -printf '%s %P\\n' 2>/dev/null"
+        // Single `find` call: print size and relative path for every file.
+        // The path is single-quoted, so a quote in a folder name must be escaped.
+        let quotedPath = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let cmd = "find \(quotedPath) -type f -printf '%s %P\\n' 2>/dev/null"
         let (code, output, error) = await Shell.runAsyncWithTimeout(
             adbPath,
             args: deviceArgs(["shell", cmd]),

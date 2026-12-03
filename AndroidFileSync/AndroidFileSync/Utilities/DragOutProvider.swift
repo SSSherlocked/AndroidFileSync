@@ -13,7 +13,9 @@
 //        (`public.data`) and folders as `public.folder`, never as their specific
 //        type: Finder treats typed drags specially (text becomes a clipping and a
 //        file is refused), so one generic type behaves the same for every file.
-//        The suggested name carries the extension.
+//        The suggested name carries the extension. The item is handed over only
+//        once it is complete: Finder copies it right away, so a folder whose
+//        files were still downloading arrived empty.
 //     b. the in-app payload (`DraggedDeviceItem`, the device path), visible to
 //        this process only. It must come second: a file-promise receiver writes
 //        out the FIRST representation.
@@ -158,7 +160,9 @@ nonisolated enum DragOutProvider {
 
         if file.isDirectory {
             try FileManager.default.createDirectory(at: localURL, withIntermediateDirectories: true)
-            await downloadManager.downloadFolder(
+            // Returns once the files are on disk: Finder copies the folder as soon as
+            // we hand it over, so returning earlier gave it an empty folder.
+            try await downloadManager.downloadFolder(
                 devicePath: file.path,
                 folderName: file.name,
                 to: localURL

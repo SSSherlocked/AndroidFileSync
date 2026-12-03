@@ -2326,7 +2326,7 @@ struct ContentView: View {
             
             Task.detached(priority: .userInitiated) {
                 try? FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-                await downloadManager.downloadFolder(
+                try? await downloadManager.downloadFolder(
                     devicePath: folder.path,
                     folderName: folder.name,
                     to: destination

@@ -4,6 +4,15 @@ This file records the changes in each release of [SSSherlocked/AndroidFileSync](
 
 Earlier history belongs to the original project: [Santosh7017/AndroidFileSync](https://github.com/Santosh7017/AndroidFileSync).
 
+# AndroidFileSync v2.3.9
+
+## 🖱 Drag and drop
+
+- **Folders dragged to Finder arrive with their files**: dragging a folder from the phone to Finder started the download but left an empty folder in Finder. Finder now receives the folder once all its files are downloaded. If some files can't be downloaded, the folder arrives without them and they are shown as failed in the transfer list.
+- **Folders with an apostrophe in their name** (such as "Mom's photos") can be downloaded; reading their contents used to fail.
+
+---
+
 # AndroidFileSync v2.3.8
 
 ## 📦 Download

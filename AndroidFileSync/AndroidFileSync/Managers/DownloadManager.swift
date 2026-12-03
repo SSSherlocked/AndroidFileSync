@@ -40,6 +40,10 @@ class DownloadManager: ObservableObject {
         let fileSize: UInt64
         let localPath: String
         var retryCount: Int = 0
+        /// Called exactly once when the item leaves the queue for good:
+        /// `true` when the file is on disk, `false` when it failed or was cancelled.
+        /// Not called when the item is re-queued for a retry.
+        var onFinish: (@Sendable (Bool) -> Void)? = nil
     }
     
     // Download queue properties
@@ -366,8 +370,12 @@ class DownloadManager: ObservableObject {
         
         // Drain the pending queue so nothing else starts
         queueLock.lock()
+        let drained = pendingFiles
         pendingFiles.removeAll()
         queueLock.unlock()
+        for item in drained {
+            item.onFinish?(false)
+        }
         
         taskLock.lock()
         let allTasks = activeTasks
@@ -717,16 +725,33 @@ class DownloadManager: ObservableObject {
         return downloadTask
     }
     
+    /// Downloads the files and returns only once every one of them has finished:
+    /// downloaded, failed or cancelled. `downloadMultipleFiles` returns as soon as
+    /// the files are queued, which is too early for anyone who hands the result on
+    /// (a folder dragged to Finder is copied the moment we return it).
+    /// - Returns: How many of the files are on disk.
+    @discardableResult
+    func downloadMultipleFilesAndWait(
+        files: [(devicePath: String, fileName: String, fileSize: UInt64, localPath: String)]
+    ) async -> Int {
+        let tracker = DownloadCompletionTracker(expected: files.count)
+        await downloadMultipleFiles(files: files, onFinish: { tracker.finish($0) })
+        return await tracker.wait()
+    }
+
     /// Downloads multiple files in parallel with a sliding window approach.
     /// Reads `maxConcurrent` dynamically so live adjustments take effect on the next slot.
+    /// Returns once the files are queued, not downloaded. `onFinish` is called once
+    /// per file when it leaves the queue for good (see `DownloadQueueItem.onFinish`).
     func downloadMultipleFiles(
         files: [(devicePath: String, fileName: String, fileSize: UInt64, localPath: String)],
-        maxConcurrent fixedMax: Int? = nil   // nil = use self.maxConcurrent (live)
+        maxConcurrent fixedMax: Int? = nil,   // nil = use self.maxConcurrent (live)
+        onFinish: (@Sendable (Bool) -> Void)? = nil
     ) async {
         guard !files.isEmpty else { return }
-        
+
         var itemsToDownload = files
-        
+
         // Native Mac check: identify files that already exist on the local destination
         let conflictingItems = files.filter { FileManager.default.fileExists(atPath: $0.localPath) }
         if !conflictingItems.isEmpty {
@@ -739,15 +764,18 @@ class DownloadManager: ObservableObject {
                 break // Proceed with all files (will overwrite)
             case .skip:
                 itemsToDownload = files.filter { !FileManager.default.fileExists(atPath: $0.localPath) }
+                // The skipped files are already on disk
+                for _ in 0..<(files.count - itemsToDownload.count) { onFinish?(true) }
             case .cancel:
+                for _ in files { onFinish?(false) }
                 return
             }
         }
-        
+
         guard !itemsToDownload.isEmpty else { return }
-        
+
         queueLock.lock()
-        let items = itemsToDownload.map { DownloadQueueItem(devicePath: $0.devicePath, fileName: $0.fileName, fileSize: $0.fileSize, localPath: $0.localPath) }
+        let items = itemsToDownload.map { DownloadQueueItem(devicePath: $0.devicePath, fileName: $0.fileName, fileSize: $0.fileSize, localPath: $0.localPath, onFinish: onFinish) }
         pendingFiles.append(contentsOf: items)
         let shouldStart = !isProcessingQueue
         if shouldStart { isProcessingQueue = true }
@@ -1058,7 +1086,11 @@ class DownloadManager: ObservableObject {
                             if isDisconnected && newRetryCount <= 5 && !isBatchCanc && !isItemCancelled && !deviceSwitched {
                                 print("📶 DownloadManager: Connection lost during download of \(file.fileName). Retry \(newRetryCount)/5. Re-enqueuing...")
                                 
-                                await MainActor.run {
+                                // Re-check cancellation here: a batch cancelled since the check
+                                // above has drained the queue, and an item put back now would
+                                // never run or report that it finished.
+                                connErrorOccurred = await MainActor.run { () -> Bool in
+                                    guard !self.isBatchCancelled else { return false }
                                     self.isConnectionOffline = true
                                     if self.isAutoConcurrency {
                                         self.activeCongestionCap = max(2, self.activeCongestionCap / 2)
@@ -1067,8 +1099,8 @@ class DownloadManager: ObservableObject {
                                     self.queueLock.lock()
                                     self.pendingFiles.insert(updatedFile, at: 0)
                                     self.queueLock.unlock()
+                                    return true
                                 }
-                                connErrorOccurred = true
                                 
                                 // Update UI error status
                                 await MainActor.run {
@@ -1103,6 +1135,15 @@ class DownloadManager: ObservableObject {
                                 self.internalBatchCompleted += 1
                                 self.progressLock.unlock()
                             }
+                        }
+
+                        // A re-queued item reports when its retry finishes. A cancelled
+                        // pull returns without an error and may leave a partial file,
+                        // so it never counts as downloaded.
+                        if !connErrorOccurred {
+                            let downloaded = didSucceed && !isItemCanc && !isBatchCanc
+                                && FileManager.default.fileExists(atPath: file.localPath)
+                            file.onFinish?(downloaded)
                         }
                     }
                 }
@@ -1150,9 +1191,15 @@ class DownloadManager: ObservableObject {
             self.stopTimerIfNeeded()
             self.uploadManager?.forceReevaluateConcurrencyLimit()
         }
-        
+
         // End sleep prevention now that all downloads are done
         endPreventingSleep()
+
+        // Files queued while this run was winding down found it still running and
+        // did not start one; without this they would wait for the next download.
+        if !isBatchCancelled {
+            triggerProcessQueue(fixedMax: fixedMax)
+        }
     }
     
     // MARK: - Timestamp Preservation
@@ -1178,7 +1225,12 @@ class DownloadManager: ObservableObject {
     
     /// Recursively scans `devicePath` on the Android device then downloads the whole tree,
     /// preserving the directory structure under `localDirectory`.
-    func downloadFolder(devicePath: String, folderName: String, to localDirectory: URL) async {
+    ///
+    /// Returns only once every file has finished, so the folder is complete when it
+    /// returns (a drag to Finder copies it right then). Files that fail are left out
+    /// and shown as failed in the transfer list.
+    /// - Throws: when the folder can't be read, or none of its files could be downloaded.
+    func downloadFolder(devicePath: String, folderName: String, to localDirectory: URL) async throws {
         // Show scanning state
         await MainActor.run {
             isScanning = true
@@ -1191,7 +1243,7 @@ class DownloadManager: ObservableObject {
         } catch {
             print("❌ Folder scan failed: \(error)")
             await MainActor.run { isScanning = false; scanningFolderName = "" }
-            return
+            throw error
         }
         
         await MainActor.run {
@@ -1206,25 +1258,76 @@ class DownloadManager: ObservableObject {
             return
         }
         
-        // Build local directory structure and collect download items
-        var downloadItems: [(devicePath: String, fileName: String, fileSize: UInt64, localPath: String)] = []
-        
-        for file in files {
-            let localFileURL = localDirectory.appendingPathComponent(file.relativePath)
-            let localDir = localFileURL.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: localDir, withIntermediateDirectories: true)
-            
-            // Use just the last path component as display name
-            let fileName = (file.relativePath as NSString).lastPathComponent
-            downloadItems.append((
-                devicePath: file.devicePath,
-                fileName: fileName,
-                fileSize: file.size,
-                localPath: localFileURL.path
-            ))
+        let downloadItems = Self.folderDownloadItems(for: files, under: localDirectory)
+        for directory in Set(downloadItems.map { URL(fileURLWithPath: $0.localPath).deletingLastPathComponent() }) {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         }
         
         print("📂 Downloading folder '\(folderName)': \(downloadItems.count) files → \(localDirectory.path)")
-        await downloadMultipleFiles(files: downloadItems)
+        let downloaded = await downloadMultipleFilesAndWait(files: downloadItems)
+        print("📂 Folder '\(folderName)': \(downloaded) of \(downloadItems.count) files downloaded")
+        
+        guard downloaded > 0 else {
+            throw NSError(domain: "DownloadManager", code: -2, userInfo: [
+                NSLocalizedDescriptionKey: "None of the \(downloadItems.count) files in '\(folderName)' could be downloaded"
+            ])
+        }
+    }
+    
+    /// Where each scanned file of a folder download goes: `relativePath` under `localDirectory`.
+    nonisolated static func folderDownloadItems(
+        for files: [(devicePath: String, relativePath: String, size: UInt64)],
+        under localDirectory: URL
+    ) -> [(devicePath: String, fileName: String, fileSize: UInt64, localPath: String)] {
+        files.map { file in
+            (
+                devicePath: file.devicePath,
+                // Just the last path component as the display name
+                fileName: (file.relativePath as NSString).lastPathComponent,
+                fileSize: file.size,
+                localPath: localDirectory.appendingPathComponent(file.relativePath).path
+            )
+        }
+    }
+}
+
+/// Counts files of a batch as they finish and lets one caller wait for all of them.
+/// `finish` may be called from any thread, before or after `wait` starts.
+nonisolated final class DownloadCompletionTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var remaining: Int
+    private var succeeded = 0
+    private var waiter: CheckedContinuation<Int, Never>?
+
+    init(expected: Int) {
+        remaining = max(0, expected)
+    }
+
+    /// Records one finished file. Calls beyond the expected count are ignored.
+    func finish(_ success: Bool) {
+        lock.lock()
+        guard remaining > 0 else { lock.unlock(); return }
+        remaining -= 1
+        if success { succeeded += 1 }
+        let resume = remaining == 0 ? waiter : nil
+        if resume != nil { waiter = nil }
+        let result = succeeded
+        lock.unlock()
+        resume?.resume(returning: result)
+    }
+
+    /// Waits until every expected file has finished; returns how many succeeded.
+    func wait() async -> Int {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if remaining == 0 {
+                let result = succeeded
+                lock.unlock()
+                continuation.resume(returning: result)
+            } else {
+                waiter = continuation
+                lock.unlock()
+            }
+        }
     }
 }
