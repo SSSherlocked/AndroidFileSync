@@ -226,10 +226,10 @@ struct FileBrowserView: View, Equatable {
             
             // Loading progress (the item count lives in the status bar)
             if isLoading {
-                ProgressView().controlSize(.small)
+                LoadingSpinner()
             } else if isLoadingMoreFiles {
                 HStack(spacing: 4) {
-                    ProgressView().controlSize(.small)
+                    LoadingSpinner()
                     Text("\(files.count) items")
                         .font(.system(size: 13))
                         .foregroundColor(.secondary)
@@ -237,7 +237,7 @@ struct FileBrowserView: View, Equatable {
                 .help("Loading more files from MediaStore...")
             } else if isLoadingMetadata {
                 HStack(spacing: 4) {
-                    ProgressView().controlSize(.small)
+                    LoadingSpinner()
                     Text("\(metadataLoadedCount)/\(metadataTotalCount)")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(.secondary)
@@ -279,10 +279,12 @@ struct FileBrowserView: View, Equatable {
         var accumulated = ""
         var index = 0
 
-        if parts.starts(with: ["storage", "emulated", "0"]) {
-            accumulated = "/storage/emulated/0"
-            crumbs.append(PathCrumb(title: "Internal Storage", path: accumulated))
-            index = 3
+        // Any user's storage, through whichever mount the phone allows
+        // (AndroidStorageAccess), is shown as Internal Storage.
+        if let root = AndroidStorageAccess.storageRoot(for: currentPath) {
+            accumulated = root
+            crumbs.append(PathCrumb(title: "Internal Storage", path: root))
+            index = root.split(separator: "/").count
         } else if parts.count >= 2, parts[0] == "storage", parts[1] != "emulated", parts[1] != "self" {
             accumulated = "/storage/" + parts[1]
             crumbs.append(PathCrumb(title: "SD Card", path: accumulated))
@@ -371,9 +373,7 @@ struct FileBrowserView: View, Equatable {
     @ViewBuilder
     private var statusIndicator: some View {
         if isLoading {
-            ProgressView()
-                .scaleEffect(0.7)
-                .frame(width: 16, height: 16)
+            LoadingSpinner()
         } else {
             Text("\(files.count) items")
                 .font(.caption)
@@ -398,10 +398,7 @@ struct FileBrowserView: View, Equatable {
     private var inlineActionStatus: some View {
         HStack(spacing: 6) {
             if isPerformingAction {
-                ProgressView()
-                    .tint(inlineActionAccentColor)
-                    .scaleEffect(0.55)
-                    .frame(width: 12, height: 12)
+                LoadingSpinner(size: 12, color: inlineActionAccentColor)
                 Text(currentActionText)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(inlineActionAccentColor.opacity(0.85))
@@ -492,9 +489,7 @@ struct FileBrowserView: View, Equatable {
                                 Spacer()
                                 
                                 if deletion.isRunning {
-                                    ProgressView()
-                                        .scaleEffect(0.5)
-                                        .frame(width: 10, height: 10)
+                                    LoadingSpinner(size: 10)
                                 } else {
                                     Text("Pending")
                                         .font(.system(size: 9))
@@ -1032,5 +1027,26 @@ private struct WindowDragArea: NSViewRepresentable {
     
     class DraggableNSView: NSView {
         override var mouseDownCanMoveWindow: Bool { true }
+    }
+}
+
+// MARK: - Loading Spinner
+/// Fixed dimensions avoid the AppKit progress host's fractional constraints on macOS 27.
+struct LoadingSpinner: View {
+    var size: CGFloat = 16
+    var color: Color = .secondary
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var spinning = false
+
+    var body: some View {
+        Circle()
+            .trim(from: 0, to: 0.72)
+            .stroke(color, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+            .frame(width: size, height: size)
+            .rotationEffect(.degrees(spinning ? 360 : 0))
+            .animation(reduceMotion ? nil : .linear(duration: 0.8).repeatForever(autoreverses: false), value: spinning)
+            .onAppear { spinning = true }
+            .onDisappear { spinning = false }
+            .accessibilityLabel("Loading")
     }
 }

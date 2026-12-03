@@ -66,10 +66,19 @@ final class DeviceUsers: ObservableObject {
     @Published private(set) var activeUserID: Int = 0
     @Published private(set) var isRefreshing = false
 
+    /// Where the phone's current user's files were found reachable
+    /// (AndroidStorageAccess): usually /storage/emulated/<id>, but firmware that
+    /// blocks that path may only allow an alias such as a /mnt/runtime view.
+    @Published private(set) var resolvedStorage: AndroidStorageAccess.Storage?
+
     var activeUser: DeviceUser? { users.first { $0.id == activeUserID } }
 
+    /// The folder the browser treats as the active user's storage.
     var activeStorageRoot: String {
-        activeUser?.storageRoot ?? Self.ownerStorageRoot
+        if let resolvedStorage, resolvedStorage.userID == activeUserID {
+            return resolvedStorage.path
+        }
+        return activeUser?.storageRoot ?? Self.ownerStorageRoot
     }
 
     /// The switcher is only worth showing when there is more than one user.
@@ -85,6 +94,16 @@ final class DeviceUsers: ObservableObject {
     func reset() {
         users = []
         activeUserID = 0
+        resolvedStorage = nil
+    }
+
+    /// Records where the current user's storage is reachable (nil when unknown).
+    /// Before the user list is known, that user is the one shown.
+    func setResolvedStorage(_ storage: AndroidStorageAccess.Storage?) {
+        resolvedStorage = storage
+        if let storage, users.isEmpty {
+            activeUserID = storage.userID
+        }
     }
 
     /// Lists the users, tests each one's access and selects the phone's foreground

@@ -37,19 +37,23 @@ class ThumbnailProvider: ObservableObject {
     
     /// The directory currently being loaded — prevents duplicate loads
     private var currentLoadingPath: String?
+
+    /// Latest request received while the current directory is still loading.
+    /// Progressive directory updates can otherwise leave later files without thumbnails.
+    private var pendingRequest: (files: [UnifiedFile], path: String)?
     
     /// Extensions we attempt to fetch image thumbnails for
-    private static let imageExtensions: Set<String> = [
+    private nonisolated(unsafe) static let imageExtensions: Set<String> = [
         "jpg", "jpeg", "png", "gif", "heic", "webp", "bmp", "tiff"
     ]
     
     /// Extensions we attempt to fetch video thumbnails for
-    private static let videoExtensions: Set<String> = [
+    private nonisolated(unsafe) static let videoExtensions: Set<String> = [
         "mp4", "mov", "avi", "mkv", "m4v", "webm"
     ]
     
     /// All thumbnailable extensions
-    private static let thumbnailableExtensions: Set<String> =
+    private nonisolated(unsafe) static let thumbnailableExtensions: Set<String> =
         imageExtensions.union(videoExtensions)
     
     // MARK: - Media Type
@@ -58,12 +62,30 @@ class ThumbnailProvider: ObservableObject {
         case image
         case video
         
-        /// The content:// URI prefix for this media type
-        var contentUri: String {
+        /// Type-specific MediaStore collections, newest volume name first after
+        /// the broadly compatible legacy alias.
+        nonisolated var contentUris: [String] {
             switch self {
-            case .image: return "content://media/external/images/media"
-            case .video: return "content://media/external/video/media"
+            case .image:
+                return [
+                    "content://media/external/images/media",
+                    "content://media/external_primary/images/media"
+                ]
+            case .video:
+                return [
+                    "content://media/external/video/media",
+                    "content://media/external_primary/video/media"
+                ]
             }
+        }
+
+        nonisolated var querySources: [(queryUri: String, thumbnailUri: String)] {
+            [
+                (contentUris[0], contentUris[0]),
+                (contentUris[1], contentUris[1]),
+                ("content://media/external/file", contentUris[0]),
+                ("content://media/external_primary/file", contentUris[1])
+            ]
         }
     }
     
@@ -72,8 +94,10 @@ class ThumbnailProvider: ObservableObject {
     /// Request thumbnails for a list of files in a directory.
     /// Cancels any in-flight loading from a previous directory.
     func requestThumbnails(for files: [UnifiedFile], currentPath: String) {
-        // Skip if already loading this exact directory
-        if currentLoadingPath == currentPath { return }
+        if currentLoadingPath == currentPath, loadingTask != nil {
+            pendingRequest = (files, currentPath)
+            return
+        }
         
         // Cancel previous loading
         cancelLoading()
@@ -95,17 +119,60 @@ class ThumbnailProvider: ObservableObject {
             touchLRU(file.path)
         }
         
+        // Capture everything we need before going off-main
+        let priorityCount = min(20, uncachedFiles.count)
+        let priorityFiles = Array(uncachedFiles.prefix(priorityCount))
+        let remainingFiles = Array(uncachedFiles.dropFirst(priorityCount))
+        let adbPath = ADBManager.getADBPath()
+        let physicalDir = FilePreviewManager.resolveToPhysicalPath(currentPath)
+        let maxConcurrent = maxConcurrentFetches
+        // Snapshot device args prefix once on main actor so the detached task doesn't need to hop back
+        let deviceArgsPrefix = ADBManager.activeDeviceSerial.map {
+            ["-P", String(Shell.serverPortBySerial[$0] ?? (Shell.useDefaultServer ? 5037 : Shell.appADBServerPort)), "-s", $0]
+        } ?? [String]()
+        
+        guard !adbPath.isEmpty else { return }
+
+        // Use Task.detached so the ENTIRE fetch pipeline runs off the main thread.
+        // The parent Task wrapper handles cancellation propagation + main-actor bookkeeping.
         loadingTask = Task {
-            // Priority: load first 20 files immediately (visible viewport),
-            // then load the rest in the background
-            let priorityCount = min(20, uncachedFiles.count)
-            let priorityFiles = Array(uncachedFiles.prefix(priorityCount))
-            let remainingFiles = Array(uncachedFiles.dropFirst(priorityCount))
-            
-            await loadThumbnailsBatch(files: priorityFiles, currentPath: currentPath)
-            
+            // Priority batch — run completely off main thread
+            let priorityResults = await Task.detached {
+                await Self.loadBatchOffMain(
+                    files: priorityFiles,
+                    physicalDir: physicalDir,
+                    adbPath: adbPath,
+                    maxConcurrent: maxConcurrent,
+                    deviceArgsPrefix: deviceArgsPrefix
+                )
+            }.value
+
+            guard !Task.isCancelled else { return }
+            self.batchStoreThumbnails(priorityResults)
+
+            // Remaining batch
             if !remainingFiles.isEmpty, !Task.isCancelled {
-                await loadThumbnailsBatch(files: remainingFiles, currentPath: currentPath)
+                let remainingResults = await Task.detached {
+                    await Self.loadBatchOffMain(
+                        files: remainingFiles,
+                        physicalDir: physicalDir,
+                        adbPath: adbPath,
+                        maxConcurrent: maxConcurrent,
+                        deviceArgsPrefix: deviceArgsPrefix
+                    )
+                }.value
+
+                guard !Task.isCancelled else { return }
+                self.batchStoreThumbnails(remainingResults)
+            }
+
+            guard !Task.isCancelled, self.currentLoadingPath == currentPath else { return }
+            self.loadingTask = nil
+            self.currentLoadingPath = nil
+
+            if let pending = self.pendingRequest, pending.path == currentPath {
+                self.pendingRequest = nil
+                self.requestThumbnails(for: pending.files, currentPath: pending.path)
             }
         }
     }
@@ -115,6 +182,7 @@ class ThumbnailProvider: ObservableObject {
         loadingTask?.cancel()
         loadingTask = nil
         currentLoadingPath = nil
+        pendingRequest = nil
     }
     
     /// Clear the entire cache (e.g. on device disconnect)
@@ -123,102 +191,177 @@ class ThumbnailProvider: ObservableObject {
         accessOrder.removeAll()
     }
     
-    // MARK: - Batch Loading
+    // MARK: - Batch Loading (runs entirely off the main thread)
     
-    /// Load thumbnails by querying images and videos separately from MediaStore.
-    private func loadThumbnailsBatch(files: [UnifiedFile], currentPath: String) async {
-        let adbPath = ADBManager.getADBPath()
-        guard !adbPath.isEmpty else { return }
-        
+    /// Load thumbnails for a batch of files completely off the main thread.
+    /// Returns results for the caller to store on MainActor.
+    private nonisolated static func loadBatchOffMain(
+        files: [UnifiedFile],
+        physicalDir: String,
+        adbPath: String,
+        maxConcurrent: Int,
+        deviceArgsPrefix: [String]
+    ) async -> [(String, NSImage)] {
         // Split files by media type
-        let imageFiles = files.filter { Self.imageExtensions.contains($0.pathExtension) }
-        let videoFiles = files.filter { Self.videoExtensions.contains($0.pathExtension) }
+        let imageFiles = files.filter { imageExtensions.contains($0.pathExtension) }
+        let videoFiles = files.filter { videoExtensions.contains($0.pathExtension) }
         
-        // Normalize the directory path for MediaStore
-        let physicalDir = FilePreviewManager.resolveToPhysicalPath(currentPath)
-        let escapedDir = physicalDir.replacingOccurrences(of: "'", with: "'\\''")
-        
+        var allResults: [(String, NSImage)] = []
+
         // Fetch image thumbnails
         if !imageFiles.isEmpty, !Task.isCancelled {
-            await fetchMediaStoreThumbnails(
+            let results = await fetchThumbnailsFromDevice(
                 files: imageFiles,
                 mediaType: .image,
-                escapedDir: escapedDir,
-                adbPath: adbPath
+                physicalDir: physicalDir,
+                adbPath: adbPath,
+                maxConcurrent: maxConcurrent,
+                deviceArgsPrefix: deviceArgsPrefix
             )
+            allResults.append(contentsOf: results)
         }
         
         // Fetch video thumbnails
         if !videoFiles.isEmpty, !Task.isCancelled {
-            await fetchMediaStoreThumbnails(
+            let results = await fetchThumbnailsFromDevice(
                 files: videoFiles,
                 mediaType: .video,
-                escapedDir: escapedDir,
-                adbPath: adbPath
+                physicalDir: physicalDir,
+                adbPath: adbPath,
+                maxConcurrent: maxConcurrent,
+                deviceArgsPrefix: deviceArgsPrefix
             )
+            allResults.append(contentsOf: results)
+        }
+        
+        return allResults
+    }
+
+    /// Batch-store all thumbnails in a single update to minimize SwiftUI re-renders.
+    private func batchStoreThumbnails(_ results: [(String, NSImage)]) {
+        guard !results.isEmpty else { return }
+        for (path, image) in results {
+            thumbnails[path] = image
+            touchLRU(path)
+        }
+        // Evict oldest entries if over limit
+        while accessOrder.count > maxCacheSize {
+            let oldest = accessOrder.removeFirst()
+            thumbnails.removeValue(forKey: oldest)
         }
     }
-    
-    /// Query MediaStore for a specific media type and fetch thumbnails.
-    private func fetchMediaStoreThumbnails(
+
+    /// Query MediaStore and fetch thumbnails entirely off the main thread.
+    /// Returns an array of (filePath, thumbnail) pairs for the caller to store on MainActor.
+    private nonisolated static func fetchThumbnailsFromDevice(
         files: [UnifiedFile],
         mediaType: MediaType,
-        escapedDir: String,
-        adbPath: String
-    ) async {
+        physicalDir: String,
+        adbPath: String,
+        maxConcurrent: Int,
+        deviceArgsPrefix: [String],
+        allowMediaScanRetry: Bool = true
+    ) async -> [(String, NSImage)] {
         // Build name → file lookup
         var nameToFile: [String: UnifiedFile] = [:]
-        for file in files { nameToFile[file.name] = file }
-        
-        // Batch query: get all _id + _display_name for this media type in directory
-        let queryCmd = "content query --uri \"\(mediaType.contentUri)\" --projection _id:_display_name --where \"_data LIKE '\(escapedDir)/%' AND _data NOT LIKE '\(escapedDir)/%/%'\""
-        
-        let (queryCode, queryOutput, queryErr) = await Shell.runAsyncWithTimeout(
-            adbPath, args: ADBManager.deviceArgs(["shell", queryCmd]), timeoutSeconds: 10
-        )
-        
-        guard !Task.isCancelled else { return }
-        
-        print("🖼️ Thumbnails [\(mediaType.rawValue)]: query code=\(queryCode), output length=\(queryOutput.count), err='\(queryErr.prefix(100))'")
+        for file in files {
+            nameToFile[file.name] = file
+            nameToFile[file.name.lowercased()] = file
+        }
+
+        let escapedDir = physicalDir.replacingOccurrences(of: "'", with: "'\\''"  )
+        var selections = ["_data LIKE '\(escapedDir)/%' AND _data NOT LIKE '\(escapedDir)/%/%'"]
+        if let relativeDir = mediaStoreRelativeDirectory(for: physicalDir) {
+            let escapedRelativeDir = relativeDir.replacingOccurrences(of: "'", with: "'\\''"  )
+            selections.append("relative_path='\(escapedRelativeDir)'")
+        }
+        let escapedNames = files.prefix(100).map {
+            "'\($0.name.replacingOccurrences(of: "'", with: "'\\''"  ))'"
+        }
+        if !escapedNames.isEmpty {
+            selections.append("_display_name IN (\(escapedNames.joined(separator: ",")))")
+        }
         
         // Parse the batch response into (id, file) pairs
-        var entries: [(id: String, file: UnifiedFile)] = []
-        
-        if queryCode == 0, !queryOutput.isEmpty {
-            let rows = queryOutput.components(separatedBy: "\n")
-            for row in rows where row.contains("_id=") {
-                guard let mediaId = FilePreviewManager.parseMediaStoreId(from: row),
-                      let displayName = Self.parseDisplayName(from: row),
-                      let file = nameToFile[displayName] else { continue }
-                entries.append((id: mediaId, file: file))
+        var entries: [(id: String, file: UnifiedFile, thumbnailUri: String)] = []
+        var matchedPaths = Set<String>()
+
+        queryLoop: for source in mediaType.querySources {
+            for selection in selections {
+                let queryCmd = "content query --uri \"\(source.queryUri)\" --projection _id:_display_name --where \"\(selection)\""
+                let (queryCode, queryOutput, queryErr) = await Shell.runAsyncWithTimeout(
+                    adbPath,
+                    args: deviceArgsPrefix + ["shell", queryCmd],
+                    timeoutSeconds: 4
+                )
+
+                guard !Task.isCancelled else { return [] }
+
+                print("🖼️ Thumbnails [\(mediaType.rawValue)] \(source.queryUri): code=\(queryCode), output=\(queryOutput.count), err='\(queryErr.prefix(100))'")
+
+                guard queryCode == 0, !queryOutput.isEmpty else { continue }
+                for row in queryOutput.components(separatedBy: "\n") where row.contains("_id=") {
+                    guard let mediaId = FilePreviewManager.parseMediaStoreId(from: row),
+                          let displayName = parseDisplayName(from: row),
+                          let file = nameToFile[displayName] ?? nameToFile[displayName.lowercased()],
+                          matchedPaths.insert(file.path).inserted else { continue }
+                    entries.append((id: mediaId, file: file, thumbnailUri: source.thumbnailUri))
+                }
+
+                if matchedPaths.count == files.count {
+                    break queryLoop
+                }
             }
         }
         
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else { return [] }
         
         if entries.isEmpty {
-            print("⚠️ Thumbnails [\(mediaType.rawValue)]: No MediaStore entries found, trying individual queries...")
-            await loadThumbnailsIndividually(files: files, mediaType: mediaType, adbPath: adbPath)
-            return
+            if allowMediaScanRetry {
+                print("⚠️ Thumbnails [\(mediaType.rawValue)]: No MediaStore entries; requesting an on-device media scan...")
+                // Trigger media scan directly via ADB to avoid hopping to MainActor
+                let scanPaths = files.map(\.path).joined(separator: " ")
+                let scanCmd = "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://\(scanPaths.components(separatedBy: " ").first ?? "")"
+                _ = await Shell.runAsync(adbPath, args: deviceArgsPrefix + ["shell", scanCmd])
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled else { return [] }
+                return await fetchThumbnailsFromDevice(
+                    files: files,
+                    mediaType: mediaType,
+                    physicalDir: physicalDir,
+                    adbPath: adbPath,
+                    maxConcurrent: maxConcurrent,
+                    deviceArgsPrefix: deviceArgsPrefix,
+                    allowMediaScanRetry: false
+                )
+            } else {
+                print("⚠️ Thumbnails [\(mediaType.rawValue)]: MediaStore unavailable after scan; using file icons.")
+            }
+            return []
         }
         
         print("🖼️ Thumbnails [\(mediaType.rawValue)]: Found \(entries.count) entries, fetching thumbnails...")
         
-        // Fetch thumbnails concurrently with max concurrency
+        // Fetch thumbnails concurrently — runs off the main thread since this is a static method
+        var results: [(String, NSImage)] = []
+        
         await withTaskGroup(of: (String, NSImage?)?.self) { group in
             var activeTasks = 0
             var entryIndex = 0
             
             // Seed initial batch
-            while activeTasks < maxConcurrentFetches && entryIndex < entries.count {
+            while activeTasks < maxConcurrent && entryIndex < entries.count {
                 let entry = entries[entryIndex]
                 entryIndex += 1
                 activeTasks += 1
                 
-                group.addTask { [weak self] in
+                group.addTask {
                     guard !Task.isCancelled else { return nil }
-                    let thumb = await self?.fetchSingleThumbnail(
-                        mediaId: entry.id, mediaType: mediaType, adbPath: adbPath
+                    let thumb = await Self.fetchSingleThumbnail(
+                        mediaId: entry.id,
+                        contentUri: entry.thumbnailUri,
+                        adbPath: adbPath,
+                        deviceArgsPrefix: deviceArgsPrefix
                     )
                     return (entry.file.path, thumb)
                 }
@@ -230,7 +373,7 @@ class ThumbnailProvider: ObservableObject {
                 activeTasks -= 1
                 
                 if let (path, image) = result, let thumb = image {
-                    storeThumbnail(thumb, forPath: path)
+                    results.append((path, thumb))
                 }
                 
                 // Enqueue next
@@ -239,83 +382,39 @@ class ThumbnailProvider: ObservableObject {
                     entryIndex += 1
                     activeTasks += 1
                     
-                    group.addTask { [weak self] in
+                    group.addTask {
                         guard !Task.isCancelled else { return nil }
-                        let thumb = await self?.fetchSingleThumbnail(
-                            mediaId: entry.id, mediaType: mediaType, adbPath: adbPath
+                        let thumb = await Self.fetchSingleThumbnail(
+                            mediaId: entry.id,
+                            contentUri: entry.thumbnailUri,
+                            adbPath: adbPath,
+                            deviceArgsPrefix: deviceArgsPrefix
                         )
                         return (entry.file.path, thumb)
                     }
                 }
             }
         }
-    }
-    
-    /// Fallback: load thumbnails one by one when batch query fails
-    private func loadThumbnailsIndividually(
-        files: [UnifiedFile],
-        mediaType: MediaType,
-        adbPath: String
-    ) async {
-        await withTaskGroup(of: (String, NSImage?)?.self) { group in
-            var activeTasks = 0
-            var fileIndex = 0
-            
-            while activeTasks < maxConcurrentFetches && fileIndex < files.count {
-                let file = files[fileIndex]
-                fileIndex += 1
-                activeTasks += 1
-                
-                group.addTask { [weak self] in
-                    guard !Task.isCancelled else { return nil }
-                    let thumb = await self?.fetchThumbnailByName(
-                        fileName: file.name, mediaType: mediaType, adbPath: adbPath
-                    )
-                    return (file.path, thumb)
-                }
-            }
-            
-            for await result in group {
-                guard !Task.isCancelled else { break }
-                activeTasks -= 1
-                
-                if let (path, image) = result, let thumb = image {
-                    storeThumbnail(thumb, forPath: path)
-                }
-                
-                if fileIndex < files.count {
-                    let file = files[fileIndex]
-                    fileIndex += 1
-                    activeTasks += 1
-                    
-                    group.addTask { [weak self] in
-                        guard !Task.isCancelled else { return nil }
-                        let thumb = await self?.fetchThumbnailByName(
-                            fileName: file.name, mediaType: mediaType, adbPath: adbPath
-                        )
-                        return (file.path, thumb)
-                    }
-                }
-            }
-        }
+        
+        return results
     }
     
     // MARK: - Single Thumbnail Fetch
     
-    /// Fetch a thumbnail for a specific MediaStore _id using the correct URI for image/video.
-    private func fetchSingleThumbnail(
+    /// Fetch a thumbnail for a specific MediaStore _id.
+    /// nonisolated static so it runs off the main thread (not bound to @MainActor).
+    private nonisolated static func fetchSingleThumbnail(
         mediaId: String,
-        mediaType: MediaType,
-        adbPath: String
+        contentUri: String,
+        adbPath: String,
+        deviceArgsPrefix: [String]
     ) async -> NSImage? {
-        // Use the type-specific URI: content://media/external/images/media/<id>/thumbnail
-        //                         or: content://media/external/video/media/<id>/thumbnail
-        let thumbnailUri = "\(mediaType.contentUri)/\(mediaId)/thumbnail"
+        let thumbnailUri = "\(contentUri)/\(mediaId)/thumbnail"
         
-        let readArgs = ADBManager.deviceArgs([
+        let readArgs = deviceArgsPrefix + [
             "exec-out", "content", "read",
             "--uri", thumbnailUri
-        ])
+        ]
         
         let (_, data, _) = await Shell.runAndCaptureData(
             adbPath,
@@ -330,27 +429,10 @@ class ThumbnailProvider: ObservableObject {
         
         // Log failure for debugging (only first few)
         if data.isEmpty {
-            print("⚠️ Thumbnails: content read returned empty for \(mediaType.rawValue) id=\(mediaId)")
+            print("⚠️ Thumbnails: content read returned empty for \(thumbnailUri)")
         }
         
         return nil
-    }
-    
-    /// Fetch thumbnail by querying MediaStore with display_name
-    private func fetchThumbnailByName(
-        fileName: String,
-        mediaType: MediaType,
-        adbPath: String
-    ) async -> NSImage? {
-        let escapedName = fileName.replacingOccurrences(of: "'", with: "'\\''")
-        let queryCmd = "content query --uri \"\(mediaType.contentUri)\" --projection _id --where \"_display_name='\(escapedName)'\""
-        
-        let (_, output, _) = await Shell.runAsyncWithTimeout(
-            adbPath, args: ADBManager.deviceArgs(["shell", queryCmd]), timeoutSeconds: 5
-        )
-        
-        guard let mediaId = FilePreviewManager.parseMediaStoreId(from: output) else { return nil }
-        return await fetchSingleThumbnail(mediaId: mediaId, mediaType: mediaType, adbPath: adbPath)
     }
     
     // MARK: - Cache Management
@@ -374,13 +456,26 @@ class ThumbnailProvider: ObservableObject {
     }
     
     // MARK: - Parsing
-    
+
+    private nonisolated static func mediaStoreRelativeDirectory(for physicalDirectory: String) -> String? {
+        let prefixes = [
+            "/storage/emulated/0/",
+            "/storage/self/primary/",
+            "/mnt/user/0/primary/"
+        ]
+        guard let prefix = prefixes.first(where: { physicalDirectory.hasPrefix($0) }) else {
+            return nil
+        }
+        let relative = String(physicalDirectory.dropFirst(prefix.count))
+        return relative.isEmpty ? nil : relative + (relative.hasSuffix("/") ? "" : "/")
+    }
+
     /// Parse `_display_name` from a content query row.
     /// Handles formats like:
     ///   "Row: 0 _id=12345, _display_name=IMG_20260801.jpg"
     ///   "Row: 0 _display_name=IMG_20260801.jpg, _id=12345"
     /// Also handles names with spaces by reading until the next comma-space or end of line.
-    private static func parseDisplayName(from row: String) -> String? {
+    private nonisolated static func parseDisplayName(from row: String) -> String? {
         guard let startRange = row.range(of: "_display_name=") else { return nil }
         let afterKey = row[startRange.upperBound...]
         

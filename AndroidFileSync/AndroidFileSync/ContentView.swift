@@ -39,6 +39,8 @@ struct ContentView: View {
     @AppStorage(BrowserPreferences.viewModeKey) private var viewModeRaw = BrowserViewMode.list.rawValue
     @State private var showGoToFolder = false
     @State private var isLoading = false
+    @State private var fileLoadError: String?
+    @State private var storageRepairAvailable = false
     @State private var loadTask: Task<Void, Never>? = nil
     @State private var folderSizes: [String: UInt64] = [:]
     /// Buffer for collecting folder sizes off the main render cycle.
@@ -79,7 +81,7 @@ struct ContentView: View {
     
     // Trash view state
     @State private var showTrashView = false
-    @State private var showWirelessConnect = false
+    @State private var wirelessDestination: WirelessConnectView.PairingTab?
 
     // USB Occupied (Claim USB) state — shown on homepage
     @State private var isUSBOccupied = false
@@ -236,9 +238,7 @@ struct ContentView: View {
             
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(width: 16, height: 16)
+                    LoadingSpinner()
                     
                     Text(statusText)
                         .font(.system(size: 12, weight: .medium))
@@ -317,13 +317,11 @@ struct ContentView: View {
                 
                 Spacer()
                 
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(width: 16, height: 16)
+                LoadingSpinner()
                 
                 // Manual retry button — opens wireless connect view
                 Button {
-                    showWirelessConnect = true
+                    wirelessDestination = .qrCode
                 } label: {
                     Text("Connect")
                         .font(.system(size: 11, weight: .medium))
@@ -484,13 +482,14 @@ struct ContentView: View {
                 })
                     .frame(width: 450, height: 400)
             }
-            .sheet(isPresented: $showWirelessConnect) {
+            .sheet(item: $wirelessDestination) { destination in
                 WirelessConnectView(deviceManager: deviceManager, onConnected: {
                     Task {
                         currentPath = await deviceManager.getRealStoragePath()
                         await loadFiles()
                     }
-                })
+                }, initialTab: destination)
+                .id(destination)
             }
             .background(
                 Group {
@@ -543,6 +542,9 @@ struct ContentView: View {
     private var contentWithAlerts: some View {
         layoutContent
             .alert("Error", isPresented: $showErrorAlert) {
+                if AndroidStorageAccess.isPermissionDenied(errorMessage) {
+                    Button("Fix storage access") { repairStorageAccess() }
+                }
                 Button("OK", role: .cancel) { fileActionManager.clearError() }
             } message: {
                 Text(errorMessage)
@@ -612,19 +614,36 @@ struct ContentView: View {
             .onChange(of: deviceManager.sdCardPath) { newPath in
                 sidebarManager.updateSDCard(path: newPath)
             }
-            .onChange(of: deviceManager.deviceName) { newName in
+            .onChange(of: deviceUsers.activeStorageRoot) { newRoot in
+                // The active user's storage moved (another user chosen, or the
+                // phone's storage found reachable only through another mount).
+                sidebarManager.storageRoot = newRoot
+                fileActionManager.internalStoragePath = newRoot
+            }
+            .task(id: deviceManager.isConnected ? ADBManager.activeDeviceSerial : nil) {
                 // Reload the file browser whenever the active device changes.
-                guard deviceManager.isConnected, !newName.isEmpty, newName != "No Device" else { return }
-                Task {
-                    // A different phone has different users; test them before
-                    // choosing which storage to show.
-                    await deviceUsers.refresh()
-                    sidebarManager.storageRoot = deviceUsers.activeStorageRoot
-                    currentPath = await deviceManager.getRealStoragePath()
-                    pathHistory.removeAll()
-                    forwardHistory.removeAll()
-                    await loadFiles()
-                }
+                guard deviceManager.isConnected, let serial = ADBManager.activeDeviceSerial else { return }
+                loadTask?.cancel()
+                files = []
+                displayedFiles = []
+                selectedFiles.removeAll()
+                directoryCache.removeAll()
+                directoryCacheOrder.removeAll()
+                fileLoadError = nil
+                isLoading = true
+                // A different phone has different users; test them before
+                // choosing which storage to show.
+                await deviceUsers.refresh()
+                let path = await deviceManager.getRealStoragePath()
+                guard !Task.isCancelled, deviceManager.isConnected, ADBManager.activeDeviceSerial == serial else { return }
+                currentPath = path
+                sidebarManager.storageRoot = path
+                fileActionManager.internalStoragePath = path
+                pathHistory.removeAll()
+                forwardHistory.removeAll()
+                // Storage discovery must also run when the internal listing fails.
+                Task { await deviceManager.detectSDCard() }
+                await loadFiles()
             }
             .onChange(of: deviceManager.isConnected) { connected in
                 if connected {
@@ -654,13 +673,14 @@ struct ContentView: View {
                     selectedFiles.removeAll()
                     folderSizes = [:]
                     _folderSizesBuffer = [:]
+                    directoryCache.removeAll()
+                    directoryCacheOrder.removeAll()
+                    pathHistory.removeAll()
+                    forwardHistory.removeAll()
                     isLoading = false
+                    fileLoadError = nil
+                    storageRepairAvailable = false
                     isLoadingMetadata = false
-                } else {
-                    // Reconnected! Reload files to restore list from empty state
-                    Task {
-                        await loadFiles()
-                    }
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .afsTransferCountChanged)) { notification in
@@ -724,12 +744,37 @@ struct ContentView: View {
                     reconnectionBanner
                 }
             } else {
-                let showCustomMessage = !deviceManager.isDetecting && !deviceManager.availableDevices.isEmpty
                 EmptyStateView(
                     isDetecting: deviceManager.isDetecting,
-                    customMessage: showCustomMessage ? deviceManager.statusMessage : nil,
-                    onRetry: { Task { await initializeDevice() } },
-                    onConnectWiFi: { showWirelessConnect = true },
+                    isCheckingDevices: deviceManager.isDetectionInProgress,
+                    isSearchingWireless: deviceManager.isWirelessReconnectHuntActive,
+                    scanStartedAt: deviceManager.connectionScanStartedAt,
+                    scanTimeout: deviceManager.connectionScanTimeout,
+                    scanTimedOut: deviceManager.connectionScanTimedOut,
+                    lastCheckedAt: deviceManager.lastDetectionDate,
+                    recognizedWirelessDevices: deviceManager.recognizedWirelessDevices,
+                    isRefreshingRecognizedDevices: deviceManager.isRefreshingRecognizedDevices,
+                    lastRecognizedRefreshDate: deviceManager.lastRecognizedRefreshDate,
+                    recognizedRefreshError: deviceManager.recognizedRefreshError,
+                    connectingWirelessSerials: deviceManager.connectingWirelessSerials,
+                    recognizedConnectionErrors: deviceManager.recognizedConnectionErrors,
+                    userDisconnected: deviceManager.userDisconnected,
+                    unavailableDevice: deviceManager.availableDevices.first { $0.status != "device" },
+                    onRetry: {
+                        Task { await deviceManager.retryDeviceDetection() }
+                    },
+                    onConnectWiFi: { tab in
+                        wirelessDestination = tab
+                    },
+                    onRefreshRecognizedDevices: {
+                        Task { await deviceManager.refreshRecognizedWirelessDevices() }
+                    },
+                    onConnectRecognizedDevice: { serial in
+                        Task { await deviceManager.connectRecognizedWirelessDevice(serial: serial) }
+                    },
+                    onRemoveRecognizedDevice: { serial in
+                        deviceManager.removeRecognizedWirelessDevice(serial: serial)
+                    },
                     isUSBOccupied: isUSBOccupied,
                     isClaimingUSB: isClaimingUSB,
                     onClaimUSB: {
@@ -748,7 +793,8 @@ struct ContentView: View {
                                 showErrorAlert = true
                             }
                         }
-                    }
+                    },
+                    diagnosticsControl: diagnosticsControl
                 )
             }
 
@@ -763,7 +809,7 @@ struct ContentView: View {
             if updateChecker.shouldShowBanner {
                 HStack(spacing: 6) {
                     if updateChecker.isUpdating {
-                        ProgressView().controlSize(.mini)
+                        LoadingSpinner(size: 12)
                     } else {
                         Image(systemName: updateChecker.updateReadyToRestart ? "checkmark.circle.fill" : "arrow.down.circle.fill")
                             .font(.system(size: 11))
@@ -871,7 +917,12 @@ struct ContentView: View {
         }
         .task { await initializeDevice() }
         .onReceive(Timer.publish(every: 5, on: .main, in: .common).autoconnect()) { _ in
-            if !deviceManager.isConnected && !deviceManager.isDetecting {
+            if !deviceManager.isConnected,
+               !deviceManager.isDetectionInProgress,
+               !deviceManager.isWirelessReconnectHuntActive,
+               !deviceManager.isRefreshingRecognizedDevices,
+               !ADBPairingBrowser.isPairingActive,
+               !ADBManager.isPairingInProgress {
                 Task {
                     await deviceManager.detectDevice()
                     // Refresh USB occupied status on the homepage
@@ -942,6 +993,15 @@ struct ContentView: View {
                     // ── File Browser (+ optional preview pane) ────────────────
                     HStack(spacing: 0) {
                     VStack(spacing: 0) {
+                        if let fileLoadError {
+                            StorageAccessErrorView(message: fileLoadError,
+                                canRepair: storageRepairAvailable,
+                                isRepairing: deviceManager.isRepairingStorage,
+                                isLoading: isLoading,
+                                onRepair: repairStorageAccess,
+                                onRetry: retryFileAccess,
+                                onSaveDiagnostics: saveStorageDiagnostics)
+                        } else {
                         FileBrowserView(
                             files: displayedFiles,
                             currentPath: currentPath,
@@ -1002,6 +1062,7 @@ struct ContentView: View {
                             onOpenFile: { file in openFile(file) }
                         )
                         .equatable()
+                        }
 
                         if showStatusBar {
                             StatusBarView(
@@ -1345,7 +1406,7 @@ struct ContentView: View {
 
     /// Icon reflects the current connection type.
     private var connectionButton: some View {
-        Button { showWirelessConnect = true } label: {
+        Button { wirelessDestination = .qrCode } label: {
             if deviceManager.connectionType == .wireless {
                 Label("WiFi", systemImage: "wifi")
                     .foregroundColor(.green)
@@ -1422,6 +1483,19 @@ struct ContentView: View {
 
     // MARK: - Keyboard Shortcut Handlers
     
+    private func handleSelectAll() {
+        guard activeAppFilter == nil else { return }
+
+        // Keep the standard Command-A behavior while editing search or rename text.
+        if let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
+           textView.isFieldEditor {
+            textView.selectAll(nil)
+            return
+        }
+
+        selectedFiles = Set(displayedFiles.map(\.id))
+    }
+
     private func handleDeselectAll() {
         guard activeAppFilter == nil else { return }
         selectedFiles.removeAll()
@@ -1564,14 +1638,13 @@ struct ContentView: View {
         await deviceManager.detectDevice()
         
         // NOTE: We do NOT call loadFiles() here.
-        // The .onChange(of: deviceManager.deviceName) observer fires whenever detectDevice()
-        // sets a new device name, and it is the single source of truth for loading files.
+        // The task keyed to the connected transport is the single source for the initial load.
         // Calling loadFiles() here too caused a race condition where files were loaded twice.
         //
         // NOTE: The earlier USB cold-start polling loop (10×0.3s) was removed because:
         //  1. detectDevice() itself calls recoverPrivateUSBTransportIfNeeded() on cold-start.
         //  2. DeviceManager's wirelessHuntTask handles wireless retry in the background.
-        //  3. The 2-second Timer in layoutContent re-calls detectDevice() automatically.
+        //  3. The 5-second timer re-calls detectDevice() automatically.
         //  All three together give fast re-detection without the 3-second stall.
     }
 
@@ -1580,8 +1653,73 @@ struct ContentView: View {
     private func refreshStorageStats() {
         Task { await deviceManager.fetchStorageInfo() }
     }
+
+    private func presentFileOperationError(_ error: Error) {
+        guard !(error is CancellationError) else { return }
+        errorMessage = error.localizedDescription
+        showErrorAlert = true
+    }
+
+    private func retryFileAccess() {
+        loadTask?.cancel()
+        let serial = ADBManager.activeDeviceSerial
+        loadTask = Task {
+            isLoading = true
+            if AndroidStorageAccess.storageRoot(for: currentPath) == currentPath {
+                let path = await deviceManager.getRealStoragePath()
+                guard !Task.isCancelled, ADBManager.activeDeviceSerial == serial else { return }
+                currentPath = path
+            }
+            await loadFiles()
+        }
+    }
+
+    private func repairStorageAccess() {
+        guard !deviceManager.isRepairingStorage else { return }
+        loadTask?.cancel()
+        let serial = ADBManager.activeDeviceSerial
+        isLoading = false
+        fileLoadError = AndroidStorageAccess.Failure.permissionDenied.localizedDescription
+        storageRepairAvailable = true
+        loadTask = Task {
+            do {
+                let path = try await deviceManager.repairStorageAccess()
+                guard !Task.isCancelled, ADBManager.activeDeviceSerial == serial else { return }
+                currentPath = path
+                pathHistory.removeAll()
+                forwardHistory.removeAll()
+                directoryCache.removeAll()
+                directoryCacheOrder.removeAll()
+                sidebarManager.storageRoot = path
+                fileActionManager.internalStoragePath = path
+                await loadFiles()
+            } catch {
+                guard !Task.isCancelled, ADBManager.activeDeviceSerial == serial else { return }
+                isLoading = false
+                fileLoadError = error.localizedDescription
+                if case AndroidStorageAccess.Failure.firmwareRestricted = error {
+                    storageRepairAvailable = false
+                }
+            }
+        }
+    }
+
+    private func saveStorageDiagnostics() {
+        Task {
+            let report = await deviceManager.storageDiagnosticReport()
+            let panel = NSSavePanel()
+            panel.title = "Save storage diagnostics"
+            panel.nameFieldStringValue = "AndroidFileSync-storage-diagnostics.txt"
+            panel.allowedContentTypes = [.plainText]
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            do { try report.write(to: url, atomically: true, encoding: .utf8) }
+            catch { presentFileOperationError(error) }
+        }
+    }
     
     private func loadFiles() async {
+        let pathSnapshot = currentPath
+        let serialSnapshot = ADBManager.activeDeviceSerial
         AppLogger.log("📂 [loadFiles] Request to load directory: \(currentPath) (connection: \(deviceManager.connectionType.rawValue))")
         // Check if cancelled early
         guard !Task.isCancelled else {
@@ -1619,14 +1757,13 @@ struct ContentView: View {
         // Do the expensive work completely off main thread
         var newFiles: [UnifiedFile]
         var receivedProgressiveUpdates = false
-        let pathSnapshot = currentPath
         do {
-            newFiles = try await deviceManager.listFiles(path: currentPath) { pageFiles in
+            newFiles = try await deviceManager.listFiles(path: pathSnapshot) { pageFiles in
                 // This callback fires for each page of content:// pagination results.
                 // Append to UI immediately so user can start browsing while more pages load.
                 receivedProgressiveUpdates = true
                 Task { @MainActor in
-                    guard self.currentPath == pathSnapshot else { return }
+                    guard self.currentPath == pathSnapshot, ADBManager.activeDeviceSerial == serialSnapshot else { return }
                     self.files.append(contentsOf: pageFiles)
                     if self.isLoading {
                         // First page arrived — stop spinner, show subtle "loading more" indicator
@@ -1637,8 +1774,17 @@ struct ContentView: View {
             }
         } catch {
             AppLogger.log("❌ [loadFiles] listFiles threw error: \(error.localizedDescription)", level: .error)
-            // Restore loading state and keep the existing file list intact instead of clearing it
             await MainActor.run {
+                guard !Task.isCancelled, self.currentPath == pathSnapshot,
+                      ADBManager.activeDeviceSerial == serialSnapshot else { return }
+                storageRepairAvailable = AndroidStorageAccess.isPermissionDenied(error.localizedDescription)
+                fileLoadError = storageRepairAvailable
+                    ? AndroidStorageAccess.Failure.permissionDenied.localizedDescription
+                    : "Couldn't open this folder. Unlock your device and try again."
+                files = []
+                selectedFiles.removeAll()
+                directoryCache.removeValue(forKey: pathSnapshot)
+                directoryCacheOrder.removeAll { $0 == pathSnapshot }
                 isLoading = false
                 isLoadingMoreFiles = false
                 downloadManager.resumeUpdates()
@@ -1648,7 +1794,7 @@ struct ContentView: View {
         AppLogger.log("📂 [loadFiles] Finished fetching files. Count: \(newFiles.count)\(receivedProgressiveUpdates ? " (progressive mode)" : "")")
         
         // Check before updating UI
-        guard !Task.isCancelled else {
+        guard !Task.isCancelled, currentPath == pathSnapshot, ADBManager.activeDeviceSerial == serialSnapshot else {
             AppLogger.log("⚠️ [loadFiles] Task cancelled AFTER fetching \(newFiles.count) files — results DISCARDED (user navigated away?)")
             await MainActor.run {
                 isLoading = false
@@ -1663,6 +1809,8 @@ struct ContentView: View {
             // The final newFiles array has stat-enriched metadata — replace to upgrade placeholders.
             // In normal mode (ls worked), this is the first and only update.
             self.files = newFiles
+            fileLoadError = nil
+            storageRepairAvailable = false
             isLoading = false
             isLoadingMoreFiles = false
             downloadManager.resumeUpdates()  // Resume progress updates
@@ -1812,6 +1960,8 @@ struct ContentView: View {
         pathHistory.append(currentPath)
         forwardHistory.removeAll()  // new navigation branch — clear forward stack
         currentPath = path
+        fileLoadError = nil
+        storageRepairAvailable = false
         isLoading = true
         isLoadingMetadata = false
         isLoadingMoreFiles = false
@@ -1836,6 +1986,8 @@ struct ContentView: View {
         selectedFiles.removeAll()
         
         currentPath = previousPath
+        fileLoadError = nil
+        storageRepairAvailable = false
         isLoadingMetadata = false
         isLoadingMoreFiles = false
         folderSizes = [:]
@@ -1869,6 +2021,8 @@ struct ContentView: View {
         // Push current path to back history
         pathHistory.append(currentPath)
         currentPath = nextPath
+        fileLoadError = nil
+        storageRepairAvailable = false
         isLoadingMetadata = false
         isLoadingMoreFiles = false
         folderSizes = [:]
@@ -2088,8 +2242,8 @@ struct ContentView: View {
             let totalBytes = allItems.reduce(UInt64(0)) { $0 + $1.fileSize }
             
             // Storage Capacity Pre-flight Check
-            let rootPath = path.hasPrefix("/storage/emulated") ? "/storage/emulated/0" : (path.components(separatedBy: "/").dropLast(path.components(separatedBy: "/").count - 3).joined(separator: "/"))
-            let resolvedStorageRoot = rootPath.isEmpty ? "/storage/emulated/0" : rootPath
+            let resolvedStorageRoot = AndroidStorageAccess.storageRoot(for: path)
+                ?? "/" + path.split(separator: "/").prefix(2).joined(separator: "/")
             
             if let stats = await MainActor.run(body: { self.deviceManager.storageStats[resolvedStorageRoot] }) {
                 let freeBytes = UInt64(stats.totalBytes - stats.usedBytes)
@@ -2414,7 +2568,7 @@ struct LiveOperationRow: View {
                 .font(.system(size: 10))
             Spacer()
             if case .running = op.state {
-                ProgressView().controlSize(.mini)
+                LoadingSpinner(size: 12)
             }
         }
         .padding(.leading, 8)

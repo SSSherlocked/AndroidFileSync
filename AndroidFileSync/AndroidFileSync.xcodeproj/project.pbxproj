@@ -43,6 +43,8 @@
 				Assets.xcassets,
 				ContentView.swift,
 				Managers/ADBManager.swift,
+				Managers/ADBPairingResponse.swift,
+				Managers/AndroidStorageAccess.swift,
 				Managers/AppManager.swift,
 				Managers/ConnectionHealthMonitor.swift,
 				Managers/DeviceManager.swift,
@@ -52,20 +54,27 @@
 				Managers/FilePreviewManager.swift,
 				Managers/LocalNetworkAccess.swift,
 				Managers/OperationEngine.swift,
+				Managers/PairingMDNSProbe.swift,
+				Managers/PairingNetworkAccess.swift,
 				Managers/QRPairingService.swift,
 				Managers/SidebarManager.swift,
 				Managers/ThumbnailProvider.swift,
 				Managers/UpdateChecker.swift,
 				Managers/UploadManager.swift,
 				Managers/USBDeviceMonitor.swift,
+				Managers/WirelessDiscovery.swift,
 				Models/AppInfo.swift,
 				Models/Models.swift,
 				Resources/adb,
+				Utilities/AppCodeSigning.swift,
 				Utilities/BrowserCommands.swift,
+				Utilities/CommandProcess.swift,
 				Utilities/ConflictDialog.swift,
 				Utilities/DragOutProvider.swift,
+				Utilities/FileBrowserKeyboardNavigation.swift,
 				Utilities/FileIcon.swift,
 				Utilities/FileNameHelper.swift,
+				Utilities/FileSelectionNavigator.swift,
 				Utilities/FolderDropTarget.swift,
 				Utilities/Logger.swift,
 				Utilities/QuickAccessItem.swift,
@@ -85,12 +94,14 @@
 				Views/FilePreviewPanel.swift,
 				Views/FileRowView.swift,
 				Views/FileThumbnailView.swift,
+				Views/FileTileView.swift,
 				Views/GoToFolderView.swift,
 				Views/HeaderView.swift,
 				Views/PreviewPaneView.swift,
 				Views/SelectionToolbar.swift,
 				Views/SettingsView.swift,
 				Views/StatusBarView.swift,
+				Views/StorageAccessErrorView.swift,
 				Views/TransferProgressContainer.swift,
 				Views/TransferProgressView.swift,
 				Views/TrashView.swift,
@@ -439,7 +450,7 @@
 					/opt/homebrew/Cellar/libmtp/1.1.22/lib,
 					/opt/homebrew/Cellar/libusb/1.0.29/lib,
 				);
-				MARKETING_VERSION = 2.3.3-beta.1;
+				MARKETING_VERSION = "2.3.3";
 				PRODUCT_BUNDLE_IDENTIFIER = com.santosh.AndroidFileSync1;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -489,7 +500,7 @@
 					/opt/homebrew/Cellar/libmtp/1.1.22/lib,
 					/opt/homebrew/Cellar/libusb/1.0.29/lib,
 				);
-				MARKETING_VERSION = 2.3.3-beta.1;
+				MARKETING_VERSION = "2.3.3";
 				PRODUCT_BUNDLE_IDENTIFIER = com.santosh.AndroidFileSync1;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";

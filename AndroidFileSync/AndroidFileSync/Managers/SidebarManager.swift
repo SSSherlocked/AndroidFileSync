@@ -33,8 +33,9 @@ class SidebarManager: ObservableObject {
 
     // MARK: - Computed
 
-    /// Storage root of the active device user (owner, clone space…). Built-in
-    /// folders are stored with the owner's paths and shown under this root.
+    /// Storage root of the active device user (owner, clone space…), as reachable
+    /// on this phone (see `DeviceUsers.activeStorageRoot`). Built-in folders are
+    /// stored with the owner's paths and shown under this root.
     @Published var storageRoot = DeviceUsers.ownerStorageRoot {
         didSet {
             guard storageRoot != oldValue else { return }
@@ -122,7 +123,8 @@ class SidebarManager: ObservableObject {
 
     private func runExistenceCheck() async {
         let paths = visibleItems.map(\.path)
-        guard !paths.isEmpty else { return }
+        let storageSnapshot = storageRoot
+        guard !paths.isEmpty, let serial = ADBManager.activeDeviceSerial else { return }
 
         let adbPath = ADBManager.getADBPath()
         guard !adbPath.isEmpty else { return }
@@ -155,6 +157,9 @@ class SidebarManager: ObservableObject {
         }
 
         await MainActor.run {
+            guard ADBManager.activeDeviceSerial == serial, self.storageRoot == storageSnapshot else { return }
+            // Keep the storage entry navigable even when Android denies access.
+            newExisting.insert(storageSnapshot)
             self.existingPaths = newExisting
             self.checkedPaths = Set(paths)
         }
@@ -166,11 +171,11 @@ class SidebarManager: ObservableObject {
     /// Pass nil to remove the SD card entry (device disconnected or no card).
     func updateSDCard(path: String?) {
         guard let path else {
+            if let oldPath = sdCardItem?.path {
+                existingPaths.remove(oldPath)
+                checkedPaths.remove(oldPath)
+            }
             sdCardItem = nil
-            // Remove any stale SD card paths from tracking sets
-            let sdPaths = checkedPaths.filter { $0.hasPrefix("/storage/") && $0 != "/storage/emulated/0" }
-            existingPaths.subtract(sdPaths)
-            checkedPaths.subtract(sdPaths)
             return
         }
         sdCardItem = QuickAccessItem(

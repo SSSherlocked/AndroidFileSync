@@ -1,11 +1,11 @@
 # AndroidFileSync
 
-A free, native macOS app to transfer files between your Mac and Android phone — over USB or WiFi.
+The best free way to transfer files between Android and Mac — over USB or WiFi.
 
-No cloud. No Google account needed. Plug in via USB or connect wirelessly over WiFi.
+No cloud. No Google account needed. Drag & drop files, manage apps, and connect wirelessly with QR code pairing. Open source.
 
 ![SwiftUI](https://img.shields.io/badge/SwiftUI-macOS%2013%2B-blue)
-![Version](https://img.shields.io/badge/version-2.3.2-green)
+![Version](https://img.shields.io/badge/version-2.3.3-green)
 
 **[🌐 Project Website](https://santosh7017.github.io/AndroidFileSync/) • [📥 Download Latest Version](#installation) • [🖼️ View Previews](#preview) • [⌨️ Keyboard Shortcuts](#keyboard-shortcuts) • [❓ Troubleshooting](#troubleshooting) • [⚖️ License & Legal](#license-legal)**
 
@@ -244,7 +244,7 @@ AndroidFileSync supports familiar Finder-like keyboard shortcuts for fast, mouse
 
 ## 📊 How It Compares
 
-| Feature                    | **AndroidFileSync** (v2.3.2)           | **OpenMTP**                           | **MacDroid**                                   | **Blip**                           |
+| Feature                    | **AndroidFileSync** (v2.3.3)    | **OpenMTP**                           | **MacDroid**                                   | **Blip**                           |
 | :------------------------- | :------------------------------------- | :------------------------------------ | :--------------------------------------------- | :--------------------------------- |
 | **Cost & License**         | 🆓 **100% Free & Open Source**         | Free & Open Source                    | Paid Subscription ($19.99/yr for write access) | Free (Closed Source)               |
 | **macOS Integration**      | 🍎 **Native SwiftUI** (Lightweight)    | Electron (Heavy, non-native)          | Native drive mount (Uses system extensions)    | Electron                           |
@@ -267,6 +267,10 @@ AndroidFileSync supports familiar Finder-like keyboard shortcuts for fast, mouse
 | Transfers are slow                  | Use a USB 3.0 cable and plug into a USB 3.0 port on your Mac.                                |
 | Trash won't empty                   | Disconnect and reconnect your device, then try again.                                        |
 | App won't launch                    | Make sure you're on macOS 13.0 or newer, and that you ran the `xattr` command from step 3.   |
+
+If QR pairing detects the phone but reports **Unable to start pairing client** or **No route to host**, check **System Settings → Privacy & Security → Local Network**. If access is enabled but macOS still blocks the connection, check the build's signing identity: unsigned and ad hoc signed apps cannot reliably retain their Local Network permission across updates. Install an Apple-signed build in **Applications**, quit other copies, then open **Pair device with QR code** and scan a fresh QR. Also check whether a VPN, guest Wi-Fi, or router isolation blocks connections between your Mac and phone. AndroidFileSync attempts the actual ADB TCP handshake first; UDP mDNS diagnostics never prevent pairing. Fresh logs include the app's signing identity, version, UDP path reason, and ADB socket error when available.
+
+
 
 ---
 

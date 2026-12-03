@@ -11,6 +11,17 @@ Earlier history belongs to the original project: [Santosh7017/AndroidFileSync](h
 - **Folders dragged to Finder arrive with their files**: dragging a folder from the phone to Finder started the download but left an empty folder in Finder. Finder now receives the folder once all its files are downloaded. If some files can't be downloaded, the folder arrives without them and they are shown as failed in the transfer list.
 - **Folders with an apostrophe in their name** (such as "Mom's photos") can be downloaded; reading their contents used to fail.
 
+## 🔄 Updates from the original project
+
+This version brings in the changes from [Santosh7017/AndroidFileSync](https://github.com/Santosh7017/AndroidFileSync) up to its v2.3.3. The file browser, sidebar and drag and drop stay as they were in this fork.
+
+- **Wireless connection**: phones on the same Wi-Fi are found faster and more reliably, and reconnect on their own after an IP change or sleep/wake. QR pairing works on macOS 27 and no longer loops reconnecting. When macOS blocks local network access, the error offers a button that opens Local Network settings.
+- **Phones that block the usual storage folder**: some phones refuse access to /storage/emulated/0. The app now looks for another way into the same files. If it still can't read them, it shows what is wrong with **Fix storage access**, **Retry** and **Save diagnostics** buttons.
+- **Previews**: small videos play and scrub directly in the preview panel, and thumbnails load in the background without slowing down scrolling.
+- **New connection screen** shown while no phone is connected.
+- **Quitting never hangs**: closing the app no longer waits on adb when the phone or the network stopped answering, including on macOS 27.
+- **File names with international or special characters** download correctly.
+
 ---
 
 # AndroidFileSync v2.3.8

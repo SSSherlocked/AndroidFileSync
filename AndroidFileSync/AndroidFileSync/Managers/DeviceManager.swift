@@ -1,5 +1,4 @@
 //  DeviceManager.swift
-//  (DEFINITIVE DETECTION FIX)
 //
 
 import Foundation
@@ -7,8 +6,6 @@ internal import Combine
 
 @MainActor
 class DeviceManager: ObservableObject {
-    /// Launch-wide guard against repeating the expensive wireless reconnect loop.
-    private static var hasAttemptedWirelessReconnectThisLaunch = false
     
     // MARK: - Published Properties
     
@@ -17,15 +14,37 @@ class DeviceManager: ObservableObject {
     @Published var connectionType: ConnectionType = .none
     @Published var deviceName = "No Device"
     @Published var statusMessage = "Scanning for devices..."
+    /// Connection dashboard feedback, driven by completed queries and live Bonjour results.
+    @Published private(set) var lastDetectionDate: Date?
+    @Published private(set) var connectionScanStartedAt: Date?
+    @Published private(set) var connectionScanTimedOut = false
+    let connectionScanTimeout: TimeInterval
+    @Published private(set) var recognizedWirelessDevices: [RecognizedWirelessDevice] = []
+    @Published private(set) var isRefreshingRecognizedDevices = false
+    @Published private(set) var lastRecognizedRefreshDate: Date?
+    @Published private(set) var recognizedRefreshError: String?
+    @Published private(set) var connectingWirelessSerials: Set<String> = []
+    @Published private(set) var recognizedConnectionErrors: [String: String] = [:]
     @Published var lastWirelessIP = ""
     /// All currently connected ADB devices (USB + wireless)
     @Published var availableDevices: [ADBManager.ConnectedDevice] = []
     /// Path to the physical SD card if one is inserted, e.g. "/storage/1A2B-3C4D"
     @Published var sdCardPath: String? = nil
+    @Published private(set) var internalStoragePath = "/storage/emulated/0"
+    @Published private(set) var isRepairingStorage = false
+    private var storageDiagnosticSerial: String?
+    private var storageDiagnosticLog = StorageDiagnosticLog()
     /// Storage stats keyed by path (internal / SD card)
     @Published var storageStats: [String: StorageInfo] = [:]
     /// True when there is an active file transfer — prevents false USB disconnects from ADB contention
-    @Published var isTransferActive = false
+    @Published var isTransferActive = false {
+        didSet {
+            if !isTransferActive, pendingUSBEvent {
+                pendingUSBEvent = false
+                Task { await detectDevice() }
+            }
+        }
+    }
     
     /// Event-driven wireless connection health monitor.
     /// Uses `adb wait-for-disconnect` for instant disconnect detection and
@@ -48,89 +67,518 @@ class DeviceManager: ObservableObject {
 
     private var adbAvailable = false
     private var usbMonitor: USBDeviceMonitor? = nil
+    private let adbMonitor = ADBDeviceMonitor()
+    private var initializedSerial: String?
+    private var usbDetectionTask: Task<Void, Never>?
     /// True when user explicitly disconnected — prevents auto-reconnect
     @Published var userDisconnected = false
     /// True when the background device diagnostics task has completed
     @Published var diagnosticsComplete = false
-    /// One-time flag: restart ADB server on first detection to apply env var
-    private var hasRestartedServer = false
     /// Prevent overlapping detection runs that can flood ADB and mDNS queries.
-    private var isDetectionInProgress = false
+    @Published private(set) var isDetectionInProgress = false
+    private var detectionGeneration = UUID()
+    private var detectionTask: Task<Void, Never>?
+    private var detectionTaskID = UUID()
     private var pendingDetection = false
+    private var pendingDetectionShowsProgress = false
     /// A short window after a physical USB event where a newly listed ADB USB
     /// serial should become active even if a wireless serial is already active.
     private var preferUSBUntil: Date? = nil
     /// Rate-limit default-server USB ownership recovery during normal detection.
     private var lastUSBTransportRecoveryAt: Date? = nil
     /// Single in-flight wireless hunt task to avoid spawning one per detect cycle.
-    private var wirelessHuntTask: Task<Void, Never>? = nil
+    @Published private var wirelessHuntTask: Task<Void, Never>? = nil
+    private var wirelessHuntID = UUID()
+    private var explicitlyConnectingSerial: String?
+    private var prewarmedSerials = Set<String>()
+    private var pendingUSBEvent = false
+    private var metadataTask: Task<Void, Never>?
+    private enum ReconnectEvent {
+        case tick
+        case discovery([WirelessEndpoint], String)
+        case serverRecovered
+        case connected(WirelessReconnectCandidate, Bool, String)
+    }
+    var isWirelessReconnectHuntActive: Bool {
+        guard let wirelessHuntTask else { return false }
+        return !wirelessHuntTask.isCancelled
+    }
     /// Background diagnostics task — cancelled on disconnect to avoid stale serial queries.
     private var diagnosticsTask: Task<Void, Never>? = nil
-    private var lastWirelessReconnectAttemptAt: Date? = nil
-    private static let wirelessReconnectCooldown: TimeInterval = 8.0
+    private static let wirelessReconnectCooldown: TimeInterval = 30.0
+    private var hasFinishedWirelessSearch = false
+    private var attemptedWirelessEndpoints: [String: Date] = [:]
+    private var discoveredWirelessEndpoints: [WirelessEndpoint] = []
+    private var discoveredWirelessEndpointsAt = Date.distantPast
+    private var freshDiscoveredWirelessEndpoints: [WirelessEndpoint] {
+        Date().timeIntervalSince(discoveredWirelessEndpointsAt) < 6
+            ? discoveredWirelessEndpoints.filter { WirelessDiscovery.shared.acceptsSnapshot($0) } : []
+    }
+    private var passiveDiscoveryTask: Task<Void, Never>?
+    private var recognizedRefreshTask: Task<Void, Never>?
+    private var recognizedRefreshID = UUID()
+    private var lastPassiveDiscoveryAt = Date.distantPast
     /// Cache last liveness check timestamp per wireless serial to prevent spamming adb shell commands.
     private var lastLivenessCheckAt: [String: Date] = [:]
-    private static let savedWirelessPortByIPKey = "wirelessLastKnownPortByIP"
-    
+    private var connectionScanTask: Task<Void, Never>?
+    private var connectionScanID = UUID()
     private var autoClaimUSB: Bool {
         UserDefaults.standard.bool(forKey: "autoClaimUSB")
     }
-    private static let savedWirelessTargetByIPKey = "wirelessLastKnownTargetByIP"
 
-    private static func clearSavedWirelessEndpoint(for ip: String) {
-        var savedIPs = UserDefaults.standard.stringArray(forKey: "connectedWirelessDevices") ?? []
-        savedIPs.removeAll { $0 == ip }
-        UserDefaults.standard.set(savedIPs, forKey: "connectedWirelessDevices")
-
-        var portMap = UserDefaults.standard.dictionary(forKey: savedWirelessPortByIPKey) as? [String: String] ?? [:]
-        portMap.removeValue(forKey: ip)
-        UserDefaults.standard.set(portMap, forKey: savedWirelessPortByIPKey)
-
-        var targetMap = UserDefaults.standard.dictionary(forKey: savedWirelessTargetByIPKey) as? [String: String] ?? [:]
-        targetMap.removeValue(forKey: ip)
-        UserDefaults.standard.set(targetMap, forKey: savedWirelessTargetByIPKey)
-    }
-
-    private static func saveWirelessReconnectTarget(ip: String, connectedTarget: String?) {
-        guard let connectedTarget, !connectedTarget.isEmpty else { return }
-
-        var targetMap = UserDefaults.standard.dictionary(forKey: savedWirelessTargetByIPKey) as? [String: String] ?? [:]
-        targetMap[ip] = connectedTarget
-        UserDefaults.standard.set(targetMap, forKey: savedWirelessTargetByIPKey)
-
-        if let last = connectedTarget.split(separator: ":").last {
-            var portMap = UserDefaults.standard.dictionary(forKey: savedWirelessPortByIPKey) as? [String: String] ?? [:]
-            portMap[ip] = String(last)
-            UserDefaults.standard.set(portMap, forKey: savedWirelessPortByIPKey)
-        }
-    }
-    
     enum ConnectionType: String {
         case none = "None"
         case usb = "USB"
         case wireless = "WiFi"
     }
+
+    init(connectionScanTimeout: TimeInterval = 20) {
+        self.connectionScanTimeout = connectionScanTimeout
+        beginConnectionScan()
+    }
+
+    /// One deadline for the entire foreground scan, including queued USB queries
+    /// and wireless recovery. Background events must never extend this window.
+    private func beginConnectionScan() {
+        guard connectionScanStartedAt == nil else { return }
+        let id = UUID()
+        connectionScanID = id
+        connectionScanStartedAt = Date()
+        connectionScanTimedOut = false
+        isDetecting = true
+        statusMessage = "Scanning for devices..."
+        let timeout = connectionScanTimeout
+        connectionScanTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(timeout)) }
+            catch { return }
+            guard let self, self.connectionScanID == id else { return }
+            self.cancelWirelessReconnectHunt()
+            self.detectionTask?.cancel()
+            self.detectionTask = nil
+            self.detectionTaskID = UUID()
+            self.isDetectionInProgress = false
+            self.pendingDetection = false
+            self.pendingDetectionShowsProgress = false
+            self.connectionScanTimedOut = true
+            self.statusMessage = "No device found. Enable Wireless debugging or connect a USB cable."
+            AppLogger.log("📱 [DeviceDetection] Foreground scan reached its time limit; background monitoring continues.")
+        }
+    }
+
+    private func finishConnectionScan() {
+        connectionScanID = UUID()
+        connectionScanTask?.cancel()
+        connectionScanTask = nil
+        connectionScanStartedAt = nil
+        isDetecting = false
+        if isConnected { connectionScanTimedOut = false }
+    }
+
+    private func settleConnectionScan() {
+        let needsAuthorization = availableDevices.contains { $0.status == "unauthorized" }
+        if isConnected || needsAuthorization ||
+            (!isDetectionInProgress && !pendingDetection &&
+             (!isWirelessReconnectHuntActive || hasFinishedWirelessSearch)) {
+            finishConnectionScan()
+        }
+    }
+
+    private func updateWirelessDiscoverySummary() {
+        let endpoints = WirelessDiscovery.shared.endpoints + freshDiscoveredWirelessEndpoints
+        let devices = RecognizedWirelessDevice.devices(from: endpoints,
+            rememberedSerials: Set(ADBManager.rememberedWirelessSerials),
+            namesBySerial: UserDefaults.standard.dictionary(forKey: "wirelessDisplayNameBySerial") as? [String: String] ?? [:],
+            namesByService: UserDefaults.standard.dictionary(forKey: "wirelessDisplayNameByServiceID") as? [String: String] ?? [:])
+        if recognizedWirelessDevices != devices { recognizedWirelessDevices = devices }
+    }
+
+    /// Explicitly re-browse remembered wireless identities without retrying USB
+    /// or changing the user's automatic-reconnect preference.
+    func refreshRecognizedWirelessDevices() async {
+        guard !isRefreshingRecognizedDevices, explicitlyConnectingSerial == nil,
+              !(isWirelessReconnectHuntActive && isDetecting),
+              !ADBPairingBrowser.isPairingActive, !ADBManager.isPairingInProgress,
+              !AppProcessLifecycle.isTerminating, !Task.isCancelled else { return }
+        let serials = Set(ADBManager.rememberedWirelessSerials)
+        guard !serials.isEmpty else { return }
+        // An explicit availability check takes priority over quiet reconnect work.
+        if isWirelessReconnectHuntActive { cancelWirelessReconnectHunt() }
+        let generation = detectionGeneration
+        let refreshID = UUID()
+        recognizedRefreshID = refreshID
+        isRefreshingRecognizedDevices = true
+        recognizedRefreshError = nil
+        passiveDiscoveryTask?.cancel()
+        passiveDiscoveryTask = nil
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.detectionGeneration == generation, self.recognizedRefreshID == refreshID {
+                    self.isRefreshingRecognizedDevices = false
+                    self.recognizedRefreshTask = nil
+                }
+            }
+            guard self.detectionGeneration == generation, self.recognizedRefreshID == refreshID,
+                  !Task.isCancelled else { return }
+            self.discoveredWirelessEndpoints = []
+            self.discoveredWirelessEndpointsAt = .distantPast
+            WirelessDiscovery.shared.start()
+            WirelessDiscovery.shared.refresh()
+            self.updateWirelessDiscoverySummary()
+
+            let result = await ADBManager.discoverWirelessEndpoints(for: serials)
+            guard self.detectionGeneration == generation, self.recognizedRefreshID == refreshID, !Task.isCancelled,
+                  !AppProcessLifecycle.isTerminating else { return }
+            self.discoveredWirelessEndpoints = result.endpoints
+            self.discoveredWirelessEndpointsAt = Date()
+            self.lastPassiveDiscoveryAt = Date()
+            self.updateWirelessDiscoverySummary()
+            if result.error.isEmpty {
+                self.lastRecognizedRefreshDate = Date()
+            } else {
+                self.recognizedRefreshError = "Couldn’t complete the availability check. Please try again."
+            }
+        }
+        recognizedRefreshTask = task
+        await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
+    }
+
+    /// Connect only the selected saved identity, using its current advertisements.
+    func connectRecognizedWirelessDevice(serial: String) async {
+        guard ADBManager.rememberedWirelessSerials.contains(serial),
+              !connectingWirelessSerials.contains(serial), explicitlyConnectingSerial != serial,
+              !ADBPairingBrowser.isPairingActive, !ADBManager.isPairingInProgress,
+              !AppProcessLifecycle.isTerminating, !Task.isCancelled else { return }
+        let previousHunt = wirelessHuntTask
+        cancelWirelessReconnectHunt()
+        recognizedRefreshID = UUID()
+        recognizedRefreshTask?.cancel()
+        recognizedRefreshTask = nil
+        isRefreshingRecognizedDevices = false
+        passiveDiscoveryTask?.cancel()
+        passiveDiscoveryTask = nil
+        userDisconnected = false
+        ADBPairingBrowser.suppressAutoConnect = false
+        let id = UUID()
+        wirelessHuntID = id
+        explicitlyConnectingSerial = serial
+        connectingWirelessSerials.insert(serial)
+        recognizedConnectionErrors.removeValue(forKey: serial)
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.wirelessHuntID == id {
+                    self.wirelessHuntTask = nil
+                    self.explicitlyConnectingSerial = nil
+                    self.connectingWirelessSerials.removeAll()
+                    self.hasFinishedWirelessSearch = true
+                    self.settleConnectionScan()
+                }
+            }
+            if let previousHunt { await previousHunt.value }
+            guard self.wirelessHuntID == id, !Task.isCancelled,
+                  ADBManager.rememberedWirelessSerials.contains(serial) else { return }
+            WirelessDiscovery.shared.start()
+            await self.reconnectRememberedDevices(id: id, serials: [serial])
+        }
+        wirelessHuntTask = task
+        await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
+    }
+
+    /// Forget this phone locally and prevent in-flight discovery from reconnecting it.
+    func removeRecognizedWirelessDevice(serial: String) {
+        guard ADBManager.rememberedWirelessSerials.contains(serial) else { return }
+        let endpoints = WirelessDiscovery.shared.endpoints + discoveredWirelessEndpoints
+        let matchingDevices = availableDevices.filter { $0.isWireless && $0.derivedHardwareSerial == serial }
+        let matchingTransports = Set(matchingDevices.map(\.serial))
+        let targets = Set(endpoints.filter { $0.hardwareSerial == serial }.map(\.target) + matchingDevices.map(\.serial))
+        let wasActive = matchingDevices.contains { $0.serial == ADBManager.activeDeviceSerial }
+        if explicitlyConnectingSerial == serial { cancelWirelessReconnectHunt() }
+        let forgottenTargets = ADBManager.forgetWirelessDevice(hardwareSerial: serial, additionalTargets: targets)
+        connectingWirelessSerials.remove(serial)
+        recognizedConnectionErrors.removeValue(forKey: serial)
+        for target in forgottenTargets {
+            attemptedWirelessEndpoints.removeValue(forKey: target)
+            lastLivenessCheckAt.removeValue(forKey: target)
+            prewarmedSerials.remove(target)
+        }
+        discoveredWirelessEndpoints.removeAll { $0.hardwareSerial == serial }
+        availableDevices.removeAll { matchingTransports.contains($0.serial) }
+        if wasActive {
+            metadataTask?.cancel()
+            diagnosticsTask?.cancel()
+            initializedSerial = nil
+            diagnosticsComplete = false
+            connectionHealthMonitor.stopMonitoring()
+            lastWirelessIP = ""
+            sdCardPath = nil
+            storageStats = [:]
+            isConnected = false
+            connectionType = .none
+            deviceName = "No Device"
+            statusMessage = "Device removed. Connect or pair it again to add it."
+            ADBManager.invalidateFolderSizeCache()
+        }
+        updateWirelessDiscoverySummary()
+        AppLogger.log("📱 [RecognizedDevices] Removed remembered serial=\(serial)")
+    }
     
     // MARK: - Core Logic
-    
-    func detectDevice() async {
+
+    private func startWirelessReconnectIfNeeded(connectedDevices: [ADBManager.ConnectedDevice]) {
+        guard !AppProcessLifecycle.isTerminating, !isRefreshingRecognizedDevices,
+              !userDisconnected, !ADBPairingBrowser.suppressAutoConnect,
+              !ADBPairingBrowser.isPairingActive, !ADBManager.isPairingInProgress,
+              wirelessHuntTask == nil, !connectionHealthMonitor.isReconnecting,
+              !ADBManager.getADBPath().isEmpty else { return }
+        let knownIDs = Set(ADBManager.rememberedWirelessSerials)
+        guard !knownIDs.isEmpty else { return }
+        let connectedIDs = Set(connectedDevices.filter {
+            $0.status == "device" && $0.isWireless && lastLivenessCheckAt[$0.serial] != nil
+        }.compactMap(\.derivedHardwareSerial))
+        let missing = knownIDs.subtracting(connectedIDs)
+        guard !missing.isEmpty else { return }
+        let candidates = WirelessReconnectPolicy.candidates(
+            endpoints: WirelessDiscovery.shared.endpoints + freshDiscoveredWirelessEndpoints, rememberedSerials: missing)
+        let hasNewEndpoint = candidates.contains {
+            attemptedWirelessEndpoints[$0.target].map { Date().timeIntervalSince($0) >= Self.wirelessReconnectCooldown } ?? true
+        }
+        if hasFinishedWirelessSearch && !hasNewEndpoint {
+            // Continue discovery quietly; do not reopen a loading/retry loop for old addresses.
+            refreshPassiveWirelessDiscovery(serials: missing)
+            return
+        }
+        let id = UUID()
+        wirelessHuntID = id
+        wirelessHuntTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.wirelessHuntID == id {
+                    self.wirelessHuntTask = nil
+                    self.connectingWirelessSerials.removeAll()
+                    self.hasFinishedWirelessSearch = true
+                    self.settleConnectionScan()
+                    if !self.isConnected, !self.isDetectionInProgress, !self.pendingDetection {
+                        if self.availableDevices.isEmpty {
+                            self.statusMessage = "No matching device discovered. Enable Wireless debugging and keep the phone on the same Wi-Fi."
+                        }
+                    }
+                }
+            }
+            await self.reconnectRememberedDevices(id: id, serials: missing)
+        }
+        if !hasFinishedWirelessSearch, connectionScanStartedAt != nil, !isConnected,
+           !connectedDevices.contains(where: { $0.status == "unauthorized" }) {
+            isDetecting = true
+            statusMessage = "Looking for your paired device..."
+        }
+    }
+
+    private func refreshPassiveWirelessDiscovery(serials: Set<String>) {
+        guard passiveDiscoveryTask == nil, Date().timeIntervalSince(lastPassiveDiscoveryAt) >= 10 else { return }
+        lastPassiveDiscoveryAt = Date()
+        passiveDiscoveryTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.passiveDiscoveryTask = nil }
+            let result = await ADBManager.discoverWirelessEndpoints(for: serials)
+            guard !Task.isCancelled, !AppProcessLifecycle.isTerminating else { return }
+            self.discoveredWirelessEndpoints = result.endpoints
+            self.discoveredWirelessEndpointsAt = Date()
+            self.updateWirelessDiscoverySummary()
+            self.startWirelessReconnectIfNeeded(connectedDevices: self.availableDevices)
+        }
+    }
+
+    private func reconnectRememberedDevices(id: UUID, serials: Set<String>) async {
+        let deadline = Date().addingTimeInterval(20)
+        var connectedIDs = Set<String>()
+        var active = Set<String>()
+        var attempts: [String: Int] = [:]
+        var lastAttempts: [String: Date] = [:]
+        var discoveryInFlight = false
+        var lastDiscovery = Date.distantPast
+        var tickInFlight = false
+        var recoveryNeeded = false
+        var recoveryAttempted = false
+        var recoveringServer = false
+        var lastFailures: [String: String] = [:]
+        AppLogger.log("📱 [StartupReconnect] Resolving current connect services for serials=\(serials.sorted())")
+        await withTaskGroup(of: ReconnectEvent.self) { group in
+            while Date() < deadline, !Task.isCancelled, wirelessHuntID == id,
+                  !userDisconnected, !ADBPairingBrowser.isPairingActive, !ADBManager.isPairingInProgress {
+                // Detection/metadata may confirm a phone while this hunt is
+                // waiting on discovery for another identity. Retire that phone
+                // instead of connecting it again when its next SRV update arrives.
+                connectedIDs.formUnion(availableDevices.filter {
+                    $0.status == "device" && $0.isWireless && lastLivenessCheckAt[$0.serial] != nil
+                }.compactMap(\.derivedHardwareSerial))
+                let currentSerials = serials.intersection(ADBManager.rememberedWirelessSerials)
+                if currentSerials.isSubset(of: connectedIDs) { group.cancelAll(); return }
+                let missing = currentSerials.subtracting(connectedIDs)
+                let candidates = WirelessReconnectPolicy.candidates(
+                    endpoints: WirelessDiscovery.shared.endpoints + freshDiscoveredWirelessEndpoints, rememberedSerials: missing)
+                let shouldRecover = recoveryNeeded && !recoveryAttempted && active.isEmpty &&
+                    !isConnected && ADBManager.activeDeviceSerial == nil && !Shell.useDefaultServer
+                for candidate in candidates where !shouldRecover && !recoveringServer && active.count < 2 {
+                    guard !active.contains(candidate.target), (attempts[candidate.target] ?? 0) < 2,
+                          lastAttempts[candidate.target].map({ Date().timeIntervalSince($0) >= 3 }) ?? true else { continue }
+                    let isRetry = attempts[candidate.target] != nil
+                    attempts[candidate.target, default: 0] += 1
+                    lastAttempts[candidate.target] = Date()
+                    attemptedWirelessEndpoints[candidate.target] = Date()
+                    active.insert(candidate.target)
+                    if let serial = candidate.hardwareSerial {
+                        connectingWirelessSerials.insert(serial)
+                        recognizedConnectionErrors.removeValue(forKey: serial)
+                    }
+                    group.addTask {
+                        let result = await ADBManager.connectAndVerifyWirelessTarget(candidate.target,
+                            connectTimeout: 2.5, verificationAttempts: 1,
+                            expectedHardwareSerial: candidate.hardwareSerial, refreshStaleTransport: isRetry)
+                        return .connected(candidate, result.success, result.output)
+                    }
+                }
+                if !discoveryInFlight, Date().timeIntervalSince(lastDiscovery) >= 1 {
+                    discoveryInFlight = true
+                    lastDiscovery = Date()
+                    group.addTask { [weak self] in
+                        let result = await ADBManager.discoverWirelessEndpoints(for: missing) { [weak self] endpoint in
+                            guard let self, self.wirelessHuntID == id, !Task.isCancelled,
+                                  WirelessDiscovery.shared.acceptsSnapshot(endpoint) else { return }
+                            self.discoveredWirelessEndpoints.removeAll { $0.serviceName == endpoint.serviceName }
+                            self.discoveredWirelessEndpoints.append(endpoint)
+                            self.discoveredWirelessEndpointsAt = Date()
+                            self.updateWirelessDiscoverySummary()
+                        }
+                        return .discovery(result.endpoints, result.error)
+                    }
+                }
+                if shouldRecover {
+                    recoveryAttempted = true
+                    recoveringServer = true
+                    group.addTask {
+                        _ = await ADBManager.restartServer()
+                        return .serverRecovered
+                    }
+                }
+                if !tickInFlight {
+                    tickInFlight = true
+                    group.addTask {
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        return .tick
+                    }
+                }
+                guard let event = await group.next(), !Task.isCancelled, wirelessHuntID == id else { break }
+                switch event {
+                case .tick: tickInFlight = false
+                case .discovery(let endpoints, let error):
+                    discoveryInFlight = false
+                    discoveredWirelessEndpoints = endpoints
+                    discoveredWirelessEndpointsAt = Date()
+                    updateWirelessDiscoverySummary()
+                    if ADBManager.isProtocolError(error) { recoveryNeeded = true }
+                case .serverRecovered:
+                    recoveringServer = false
+                    attempts.removeAll()
+                    lastAttempts.removeAll()
+                case .connected(let candidate, let success, let output):
+                    active.remove(candidate.target)
+                    guard let hardwareSerial = candidate.hardwareSerial,
+                          ADBManager.rememberedWirelessSerials.contains(hardwareSerial) else { continue }
+                    AppLogger.log("📱 [StartupReconnect] serial=\(candidate.hardwareSerial ?? "unknown"), target=\(candidate.target), result=\(success ? "connected" : output)")
+                    if ADBManager.isProtocolError(output) { recoveryNeeded = true }
+                    if success {
+                        if let hw = candidate.hardwareSerial {
+                            connectedIDs.insert(hw)
+                            connectingWirelessSerials.remove(hw)
+                            recognizedConnectionErrors.removeValue(forKey: hw)
+                        }
+                        markDeviceAsLive(candidate.target)
+                        await detectDevice()
+                        if serials.intersection(ADBManager.rememberedWirelessSerials).isSubset(of: connectedIDs) {
+                            group.cancelAll(); return
+                        }
+                    } else {
+                        if let hw = candidate.hardwareSerial { lastFailures[hw] = output }
+                        if ADBManager.shouldRejectWirelessEndpoint(output) {
+                            // A closed port is obsolete. Wait for a different resolved endpoint.
+                            attempts[candidate.target] = 2
+                        }
+                    }
+                }
+            }
+            group.cancelAll()
+        }
+        guard wirelessHuntID == id, !Task.isCancelled, !AppProcessLifecycle.isTerminating,
+              !ADBPairingBrowser.isPairingActive, !ADBManager.isPairingInProgress else { return }
+        for serial in serials.subtracting(connectedIDs) where ADBManager.rememberedWirelessSerials.contains(serial) {
+            recognizedConnectionErrors[serial] = lastFailures[serial].map { output in
+                ADBManager.wirelessConnectionRequiresRepair(output)
+                    ? "Pair this phone again to allow access."
+                    : "Couldn’t connect. Check Wireless debugging and Wi-Fi."
+            } ?? "Not found. Enable Wireless debugging on the same Wi-Fi."
+        }
+    }
+
+    func detectDevice(showProgress: Bool = false) async {
+        guard !AppProcessLifecycle.isTerminating, !Task.isCancelled else { return }
+        if showProgress { beginConnectionScan() }
+
         if isDetectionInProgress {
             pendingDetection = true
+            pendingDetectionShowsProgress = pendingDetectionShowsProgress || showProgress
             return
         }
         isDetectionInProgress = true
+        let id = UUID()
+        detectionTaskID = id
+        let generation = detectionGeneration
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            await self.performDeviceDetection(id: id, generation: generation)
+        }
+        // Keep ownership of the query so the foreground deadline can cancel it.
+        detectionTask = task
+        await withTaskCancellationHandler(operation: { await task.value }, onCancel: { task.cancel() })
+    }
+
+    private func performDeviceDetection(id: UUID, generation: UUID) async {
         defer {
-            isDetectionInProgress = false
-            if pendingDetection {
-                pendingDetection = false
-                Task { await self.detectDevice() }
+            if detectionGeneration == generation, detectionTaskID == id {
+                detectionTask = nil
+                isDetectionInProgress = false
+                if pendingDetection {
+                    let showPendingProgress = pendingDetectionShowsProgress
+                    pendingDetection = false
+                    pendingDetectionShowsProgress = false
+                    let scanID = connectionScanID
+                    Task {
+                        guard self.detectionGeneration == generation, self.detectionTaskID == id else { return }
+                        await self.detectDevice(showProgress: showPendingProgress && self.connectionScanID == scanID)
+                    }
+                } else {
+                    settleConnectionScan()
+                }
             }
         }
+        guard detectionGeneration == generation, !Task.isCancelled else { return }
+        updateWirelessDiscoverySummary()
 
-        print("📱 DeviceManager: Starting device detection...")
+        AppLogger.log("📱 [DeviceDetection] Starting device detection...")
 
         // Fast path: Check for already-connected devices (USB or existing wireless session)
-        var allDevices = await ADBManager.listAllConnectedDevices()
+        var allDevices = await ADBManager.listAllConnectedDevices { [weak self] devices, completedPorts in
+            guard let self, self.detectionGeneration == generation,
+                  !Task.isCancelled, !AppProcessLifecycle.isTerminating else { return }
+            // An unfinished daemon query says nothing about its existing devices.
+            let pendingDevices = self.availableDevices.filter { existing in
+                !completedPorts.contains(Shell.serverPortBySerial[existing.serial] ?? Shell.appADBServerPort) &&
+                !devices.contains(where: { $0.serial == existing.serial })
+            }
+            await self.applyDeviceSnapshot(devices + pendingDevices, generation: generation)
+        }
+        guard detectionGeneration == generation else { return }
+        guard !Task.isCancelled, !AppProcessLifecycle.isTerminating else { return }
 
         // Cold-start case: USB may already be plugged in before IOKit monitoring
         // starts. In that path, no attach callback fires, so recover private ADB
@@ -138,371 +586,75 @@ class DeviceManager: ObservableObject {
         if !allDevices.contains(where: { !$0.isWireless }), autoClaimUSB, canAttemptUSBTransportRecovery() {
             lastUSBTransportRecoveryAt = Date()
             if await ADBManager.recoverPrivateUSBTransportIfNeeded() {
+                guard detectionGeneration == generation, !Task.isCancelled else { return }
                 allDevices = await ADBManager.listAllConnectedDevices()
+                guard detectionGeneration == generation, !Task.isCancelled else { return }
                 if allDevices.contains(where: { !$0.isWireless }) {
                     preferUSBUntil = Date().addingTimeInterval(2.0)
                 }
             }
         }
         
-        // If no devices are listed, periodically retry wireless discovery/reconnect.
-        // Wireless debugging ports rotate, so a one-shot launch guard misses phones that
-        // start advertising after the app's first scan.
-        let canAttemptWirelessReconnect: Bool = {
-            guard !userDisconnected else { return false }
-            guard !ADBPairingBrowser.isPairingActive, !ADBManager.isPairingInProgress else { return false }
-            guard wirelessHuntTask == nil || wirelessHuntTask?.isCancelled == true else { return false }
-            guard let lastAttempt = lastWirelessReconnectAttemptAt else { return true }
-            return Date().timeIntervalSince(lastAttempt) >= Self.wirelessReconnectCooldown
-        }()
+        await applyDeviceSnapshot(allDevices, generation: generation)
+        guard detectionGeneration == generation, !Task.isCancelled, !AppProcessLifecycle.isTerminating else { return }
+        lastDetectionDate = Date()
+    }
 
-        if allDevices.isEmpty && canAttemptWirelessReconnect {
-            hasRestartedServer = true
-            Self.hasAttemptedWirelessReconnectThisLaunch = true
-            lastWirelessReconnectAttemptAt = Date()
-            let savedIPs = UserDefaults.standard.stringArray(forKey: "connectedWirelessDevices") ?? []
-            let savedSerials = UserDefaults.standard.stringArray(forKey: "connectedWirelessSerials") ?? []
-            
-            if !savedIPs.isEmpty || !savedSerials.isEmpty {
-                if wirelessHuntTask == nil || wirelessHuntTask?.isCancelled == true {
-                    wirelessHuntTask = Task { [weak self] in
-                    let adbPath = ADBManager.getADBPath()
-                    if !adbPath.isEmpty {
-                        guard !ADBPairingBrowser.isPairingActive, !ADBManager.isPairingInProgress else {
-                            await MainActor.run { self?.wirelessHuntTask = nil }
-                            return
-                        }
-                        print("📱 DeviceManager: No active devices. Attempting to reconnect wireless devices...")
-                        
-                        // Reconnect saved wireless devices using mDNS
-                        var connectedIPs = Set<String>()
-                        var connectedSerials = Set<String>()
-                        
-                        // ── Fast path: try saved ADB targets immediately ──
-                        // This is the fastest reconnect (~200ms) — works when the
-                        // wireless debugging port hasn't rotated since last session.
-                        let targetMap = UserDefaults.standard.dictionary(forKey: Self.savedWirelessTargetByIPKey) as? [String: String] ?? [:]
-                        let portMap = UserDefaults.standard.dictionary(forKey: Self.savedWirelessPortByIPKey) as? [String: String] ?? [:]
-                        for savedIP in savedIPs {
-                            let savedTarget = targetMap[savedIP]
-                            let fallbackTarget = portMap[savedIP].map { "\(savedIP):\($0)" }
-                            var seenTargets = Set<String>()
-                            let candidates = [savedTarget, fallbackTarget].compactMap { target -> String? in
-                                guard let target, seenTargets.insert(target).inserted else { return nil }
-                                return target
-                            }
-                            for target in candidates {
-                                print("📱 DeviceManager: [Fast] Trying saved target \(target)")
-                                let result = await ADBManager.connectAndVerifyWirelessTarget(
-                                    target, connectTimeout: 3.0, verificationAttempts: 2
-                                )
-                                if result.success {
-                                    connectedIPs.insert(savedIP)
-                                    print("📱 DeviceManager: ✅ [Fast] Reconnected and verified via saved target \(target)")
-                                    break
-                                }
-                            }
-                        }
-                        
-                        // If fast path succeeded, skip the slow mDNS hunt entirely
-                        if !connectedIPs.isEmpty {
-                            print("📱 DeviceManager: Fast reconnect succeeded, skipping mDNS hunt")
-                        } else {
-                        // ── Slow path: mDNS discovery loop ──
-                        for attempt in 1...10 {
-                            if Task.isCancelled { break }
-                            if ADBPairingBrowser.isPairingActive || ADBManager.isPairingInProgress {
-                                print("📱 DeviceManager: Pausing wireless reconnect hunt while pairing is active")
-                                break
-                            }
-                            // Skip sleep on first attempt — start immediately
-                            if attempt > 1 {
-                                try? await Task.sleep(nanoseconds: 1_000_000_000) // 1.0s
-                            }
-                            
-                            // Quick check: device may have auto-connected via mDNS
-                            // in the background — a fast `adb devices` catches this
-                            let autoConnected = await ADBManager.listAllConnectedDevices()
-                            if !autoConnected.isEmpty {
-                                print("📱 DeviceManager: Device already connected (auto-mDNS), skipping hunt")
-                                // Mark as connected so we proceed to detectDevice()
-                                for dev in autoConnected where dev.isWireless {
-                                    if let ip = dev.serial.components(separatedBy: ":").first {
-                                        connectedIPs.insert(ip)
-                                    }
-                                }
-                                if !connectedIPs.isEmpty { break }
-                            }
-                            
-                            let (code, mdnsOut, _) = await ADBManager.mdnsServicesWithRecovery()
-                            guard code == 0 else { continue }
-                            
-                            guard mdnsOut.contains("_adb-tls-connect._tcp") else {
-                                print("📱 DeviceManager: No mDNS connect services found, trying last-known ports...")
-                                // Fallback when mDNS connect service is missing:
-                                // attempt reconnect using last successful port for known IPs.
-                                for savedIP in savedIPs where !connectedIPs.contains(savedIP) {
-                                    let savedTarget = targetMap[savedIP]
-                                    let fallbackTarget = portMap[savedIP].map { "\(savedIP):\($0)" }
-                                    var seenTargets = Set<String>()
-                                    let candidates = [savedTarget, fallbackTarget].compactMap { target -> String? in
-                                        guard let target, seenTargets.insert(target).inserted else { return nil }
-                                        return target
-                                    }
-
-                                    guard !candidates.isEmpty else {
-                                        print("📱 DeviceManager: No last-known endpoint for \(savedIP); keeping its pairing record and waiting for mDNS.")
-                                        continue
-                                    }
-
-                                    for target in candidates {
-                                        print("📱 DeviceManager: Trying saved ADB target \(target)")
-                                        let result = await ADBManager.connectAndVerifyWirelessTarget(
-                                            target, connectTimeout: 4.0, verificationAttempts: 2
-                                        )
-                                        if result.success {
-                                            connectedIPs.insert(savedIP)
-                                            print("📱 DeviceManager: ✅ Reconnected and verified using saved ADB target \(target)")
-                                            break
-                                        } else {
-                                            print("📱 DeviceManager: ❌ Saved target failed: \(result.output.trimmingCharacters(in: .whitespacesAndNewlines))")
-                                        }
-                                    }
-                                }
-                                // Keep polling: Android may advertise its current connect
-                                // port a few seconds after Wi-Fi or the phone wakes up.
-                                continue
-                            }
-                            
-                            print("📱 DeviceManager: mDNS poll attempt \(attempt)/10")
-                            var attemptedTargets = Set<String>()
-                            
-                            // 1. First attempt to match by serial number (ADB 37+ mDNS)
-                            for line in mdnsOut.split(separator: "\n") {
-                                let str = String(line)
-                                guard str.contains("_adb-tls-connect._tcp") else { continue }
-                                
-                                let parts = str.split(whereSeparator: { $0 == "\t" || $0 == " " }).map(String.init)
-                                guard let serviceName = parts.first else { continue }
-                                guard let ipPort = parts.first(where: { part in
-                                    let comps = part.split(separator: ":")
-                                    return comps.count >= 2 && UInt16(comps.last ?? "") != nil
-                                }) else { continue }
-                                
-                                guard let hwSerial = ADBManager.extractHardwareSerial(from: serviceName) else { continue }
-                                if savedSerials.contains(hwSerial) && !connectedSerials.contains(hwSerial) {
-                                    guard attemptedTargets.insert(ipPort).inserted else { continue }
-                                    print("📱 DeviceManager: Reconnecting to serial \(hwSerial) at: \(ipPort)")
-                                    let result = await ADBManager.connectAndVerifyWirelessTarget(
-                                        ipPort, connectTimeout: 3.0, verificationAttempts: 2
-                                    )
-                                    if result.success {
-                                        connectedSerials.insert(hwSerial)
-                                        if let ip = ipPort.components(separatedBy: ":").first {
-                                            connectedIPs.insert(ip)
-                                        }
-                                        print("📱 DeviceManager: ✅ Connected serial \(hwSerial) to \(ipPort)")
-                                    } else {
-                                        print("📱 DeviceManager: ❌ Failed serial reconnect: \(result.output.trimmingCharacters(in: .whitespacesAndNewlines))")
-                                    }
-                                }
-                            }
-                            
-                            // 2. Fallback to matching by raw IP (for legacy networks/backwards compatibility)
-                            for savedIP in savedIPs where !connectedIPs.contains(savedIP) {
-                                for line in mdnsOut.split(separator: "\n") {
-                                    let str = String(line)
-                                    guard str.contains("_adb-tls-connect._tcp"),
-                                          str.contains(savedIP) else { continue }
-                                    let parts = str.split(whereSeparator: { $0 == "\t" || $0 == " " }).map(String.init)
-                                    guard let ipPort = parts.first(where: { $0.hasPrefix(savedIP + ":") }) else { break }
-                                    guard attemptedTargets.insert(ipPort).inserted else { break }
-                                    
-                                    print("📱 DeviceManager: Reconnecting to IP: \(ipPort)")
-                                    let result = await ADBManager.connectAndVerifyWirelessTarget(
-                                        ipPort, connectTimeout: 3.0, verificationAttempts: 2
-                                    )
-                                    if result.success {
-                                        connectedIPs.insert(savedIP)
-                                        print("📱 DeviceManager: ✅ Connected IP to \(ipPort)")
-                                    } else {
-                                        print("📱 DeviceManager: ❌ Failed IP reconnect: \(result.output.trimmingCharacters(in: .whitespacesAndNewlines))")
-                                    }
-                                    break
-                                }
-                            }
-                            
-                            let targetSerialCount = savedSerials.count
-                            let targetIPCount = savedIPs.count
-                            let serialReached = targetSerialCount > 0 && connectedSerials.count >= targetSerialCount
-                            let ipReached = targetIPCount > 0 && connectedIPs.count >= targetIPCount
-                            if serialReached || ipReached { break }
-                        }
-                        } // end slow-path else
-                        print("📱 DeviceManager: Reconnected \(connectedSerials.count) serial-based and \(connectedIPs.count) IP-based devices")
-                        
-                        // If we successfully reconnected in the background, refresh the UI!
-                        if !connectedIPs.isEmpty || !connectedSerials.isEmpty {
-                            await self?.detectDevice()
-                        } else {
-                            // Hunt failed, explicitly update UI to disconnected ONLY if a USB device
-                            // hasn't already connected in the meantime!
-                            await MainActor.run {
-                                guard let self = self, !self.isConnected else { return }
-                                self.connectionType = .none
-                                self.deviceName = "No Device"
-                                self.statusMessage = "No device detected. Please connect your device."
-                                self.isConnected = false
-                                self.sdCardPath = nil
-                                self.storageStats = [:]
-                                self.isDetecting = false
-                            }
-                        }
-                    }
-                    await MainActor.run { self?.wirelessHuntTask = nil }
-                    }
+    private func applyDeviceSnapshot(_ snapshot: [ADBManager.ConnectedDevice], generation: UUID) async {
+        guard detectionGeneration == generation, !Task.isCancelled, !AppProcessLifecycle.isTerminating else { return }
+        var allDevices = snapshot.filter {
+            !ADBManager.isForgottenWirelessTarget($0.serial, hardwareSerial: $0.derivedHardwareSerial)
+        }
+        // An ADB daemon can retain authorization and reconnect on a new port.
+        // Resolve an unknown transport before selecting it when phones have
+        // been removed, so a port change cannot bypass the forgotten identity.
+        if ADBManager.hasForgottenWirelessDevices {
+            for device in allDevices where device.isWireless && device.derivedHardwareSerial == nil {
+                let identity = await ADBManager.getHardwareSerial(for: device.serial)
+                guard detectionGeneration == generation, !Task.isCancelled else { return }
+                if let identity, ADBManager.isForgottenWirelessDevice(hardwareSerial: identity) {
+                    allDevices.removeAll { $0.serial == device.serial }
+                    Shell.serverPortBySerial.removeValue(forKey: device.serial)
                 }
-                
-                // Return early so we DON'T overwrite the device state while the background task is running!
-                return
-            } else {
-                print("📱 DeviceManager: No saved wireless devices, trying direct mDNS connect...")
-                if wirelessHuntTask == nil || wirelessHuntTask?.isCancelled == true {
-                    wirelessHuntTask = Task { [weak self] in
-                    let adbPath = ADBManager.getADBPath()
-                    guard !adbPath.isEmpty else { return }
-
-                    var connectedAny = false
-                    for attempt in 1...10 {
-                        if Task.isCancelled { break }
-                        if ADBPairingBrowser.isPairingActive || ADBManager.isPairingInProgress { break }
-                        if attempt > 1 {
-                            try? await Task.sleep(nanoseconds: 1_000_000_000) // 1.0s
-                        }
-                        let (code, mdnsOut, _) = await ADBManager.mdnsServicesWithRecovery()
-                        guard code == 0 else {
-                            print("📱 DeviceManager: mDNS query failed with code \(code)")
-                            continue
-                        }
-                        let mdnsTrimmed = mdnsOut.trimmingCharacters(in: .whitespacesAndNewlines)
-                        print("📱 DeviceManager: mDNS services output (attempt \(attempt)/10):\n\(mdnsTrimmed.isEmpty ? "<empty>" : mdnsTrimmed)")
-
-                        let pairingServiceNames: Set<String> = Set(mdnsOut.split(separator: "\n").compactMap { line in
-                            let str = String(line)
-                            guard str.contains("_adb-tls-pairing._tcp") else { return nil }
-                            return str.split(whereSeparator: { $0 == "\t" || $0 == " " }).first.map(String.init)
-                        })
-
-                        var attempted = Set<String>()
-                        for line in mdnsOut.split(separator: "\n") {
-                            let str = String(line)
-                            guard str.contains("_adb-tls-connect._tcp") else { continue }
-                            let parts = str.split(whereSeparator: { $0 == "\t" || $0 == " " }).map(String.init)
-                            let serviceName = parts.first ?? ""
-                            if pairingServiceNames.contains(serviceName) {
-                                print("📱 DeviceManager: Skipping direct connect for \(serviceName); pairing dialog is open.")
-                                continue
-                            }
-                            guard let ipPort = parts.first(where: { part in
-                                let comps = part.split(separator: ":")
-                                return comps.count >= 2 && UInt16(comps.last ?? "") != nil
-                            }) else { continue }
-
-                            guard !attempted.contains(ipPort) else { continue }
-                            attempted.insert(ipPort)
-
-                            print("📱 DeviceManager: Attempting mDNS connect to \(ipPort)")
-                            let result = await ADBManager.connectAndVerifyWirelessTarget(
-                                ipPort, connectTimeout: 4.0, verificationAttempts: 2
-                            )
-                            print("📱 DeviceManager: mDNS connect+verify success=\(result.success), output=\(result.output.trimmingCharacters(in: .whitespacesAndNewlines))")
-                            if result.success {
-                                connectedAny = true
-                                print("📱 DeviceManager: ✅ mDNS direct connect succeeded: \(ipPort)")
-                                break
-                            }
-                        }
-                        if connectedAny { break }
-                    }
-
-                    if connectedAny {
-                        await self?.detectDevice()
-                    } else {
-                        print("📱 DeviceManager: mDNS direct connect did not succeed (likely needs pairing)")
-                        await MainActor.run {
-                            guard let self = self, !self.isConnected else { return }
-                            self.connectionType = .none
-                            self.deviceName = "No Device"
-                            self.statusMessage = "No device detected. Please connect your device."
-                            self.isConnected = false
-                            self.sdCardPath = nil
-                            self.storageStats = [:]
-                            self.isDetecting = false
-                        }
-                    }
-                    await MainActor.run { self?.wirelessHuntTask = nil }
-                    }
-                }
-
-                // Show the "No Device Connected" UI immediately — no saved wireless devices,
-                // so there's nothing the spinner can tell the user that the static screen can't.
-                // The hunt task runs in the background and calls detectDevice() if it succeeds.
-                await MainActor.run {
-                    if !self.isConnected {
-                        self.isDetecting = false
-                    }
-                }
-                // Keep current device state while background mDNS connect hunt runs.
-                // Without this return, the same detection cycle marks device as disconnected
-                // even though connect may succeed moments later.
-                return
             }
         }
-
-
+        lastLivenessCheckAt = lastLivenessCheckAt.filter { serial, _ in
+            snapshot.contains { $0.serial == serial && $0.status == "device" }
+        }
         // Derive active device from the list (same logic as isDeviceConnected but without a second adb call)
         if !allDevices.isEmpty {
-            // Always validate wireless devices — ADB can show stale wireless
-            // connections even after the phone disconnected or left the network.
-            let hasWireless = allDevices.contains(where: { $0.isWireless })
-            if hasWireless {
-                var validDevices: [ADBManager.ConnectedDevice] = []
-                let adbPath = ADBManager.getADBPath()
-                for dev in allDevices {
-                    if dev.isWireless {
-                        // Rate-limit the expensive getprop/shell query: only query if last check was > 15s ago
-                        let now = Date()
-                        if let lastCheck = lastLivenessCheckAt[dev.serial], now.timeIntervalSince(lastCheck) < 15.0 {
-                            validDevices.append(dev)
-                        } else {
-                            // Quick liveness check — 3.0s timeout to allow sleeping devices to respond
-                            let (code, out, _) = await Shell.runAsyncWithTimeout(
-                                adbPath,
-                                args: ["-s", dev.serial, "shell", "echo", "ok"],
-                                timeoutSeconds: 3.0
-                            )
-                            if code == 0 && out.trimmingCharacters(in: .whitespacesAndNewlines) == "ok" {
-                                validDevices.append(dev)
-                                lastLivenessCheckAt[dev.serial] = now
-                            } else {
-                                print("📱 DeviceManager: Stale wireless device removed: \(dev.serial)")
-                                // Disconnect the stale entry so ADB stops listing it
-                                let _ = await Shell.runAsyncWithTimeout(
-                                    adbPath, args: ["disconnect", dev.serial], timeoutSeconds: 2.0
-                                )
-                                lastLivenessCheckAt.removeValue(forKey: dev.serial)
-                            }
-                        }
+            let ready = allDevices.filter { $0.status == "device" }
+            let selected = ready.first { $0.serial == ADBManager.activeDeviceSerial }
+                ?? ready.first { !$0.isWireless } ?? ready.first
+            if let selected, selected.isWireless {
+                let now = Date()
+                let monitoredAndHealthy = isConnected && connectionHealthMonitor.monitoredSerial == selected.serial &&
+                    connectionHealthMonitor.isHealthy
+                if !monitoredAndHealthy, lastLivenessCheckAt[selected.serial].map({ now.timeIntervalSince($0) < 15 }) != true {
+                    let (code, output, _) = await Shell.runAsyncWithTimeout(ADBManager.getADBPath(),
+                        args: ["-s", selected.serial, "shell", "echo", "ok"], timeoutSeconds: 1.5)
+                    guard detectionGeneration == generation, !Task.isCancelled else { return }
+                    if code == 0, output.trimmingCharacters(in: .whitespacesAndNewlines) == "ok" {
+                        lastLivenessCheckAt[selected.serial] = now
                     } else {
-                        validDevices.append(dev)
+                        allDevices.removeAll { $0.serial == selected.serial }
+                        lastLivenessCheckAt.removeValue(forKey: selected.serial)
+                        // Clear stale transport asynchronously; no saved identity is removed.
+                        Task {
+                            _ = await Shell.runAsyncWithTimeout(ADBManager.getADBPath(),
+                                args: ["disconnect", selected.serial], timeoutSeconds: 1)
+                        }
                     }
                 }
-                allDevices = validDevices
             }
-            
-            let updatedSerials = allDevices.map { $0.serial }
-            let usbSerial = updatedSerials.first(where: { !ADBManager.isWirelessSerial($0) })
-            let wirelessSerial = updatedSerials.first(where: { ADBManager.isWirelessSerial($0) })
+
+            // Remove may run while the liveness query above is suspended.
+            allDevices.removeAll {
+                ADBManager.isForgottenWirelessTarget($0.serial, hardwareSerial: $0.derivedHardwareSerial)
+            }
+            let readyDevices = allDevices.filter { $0.status == "device" }
+            let usbSerial = readyDevices.first(where: { !$0.isWireless })?.serial
+            let wirelessSerial = readyDevices.first(where: { $0.isWireless })?.serial
             
             let isWirelessActive = isConnected && connectionType == .wireless
             let shouldPreferUSB = (preferUSBUntil.map { Date() <= $0 } ?? false) && !isWirelessActive
@@ -511,7 +663,7 @@ class DeviceManager: ObservableObject {
                 ADBManager.activeDeviceSerial = usbSerial
                 preferUSBUntil = nil
                 print("📱 DeviceManager: USB attach detected, switching to USB device: \(usbSerial)")
-            } else if let current = ADBManager.activeDeviceSerial, updatedSerials.contains(current) {
+            } else if let current = ADBManager.activeDeviceSerial, readyDevices.contains(where: { $0.serial == current }) {
                 // Keep current active device
                 print("📱 DeviceManager: Keeping active device: \(current)")
             } else if let usbSerial {
@@ -521,7 +673,7 @@ class DeviceManager: ObservableObject {
                 ADBManager.activeDeviceSerial = wirelessSerial
                 print("📱 DeviceManager: Using wireless device: \(wirelessSerial)")
             } else {
-                ADBManager.activeDeviceSerial = nil
+                ADBManager.activeDeviceSerial = allDevices.first?.serial
             }
             adbAvailable = !allDevices.isEmpty
         } else {
@@ -529,19 +681,25 @@ class DeviceManager: ObservableObject {
             ADBManager.activeDeviceSerial = nil
         }
         
+        startWirelessReconnectIfNeeded(connectedDevices: allDevices)
+
         // If user explicitly disconnected, don't auto-pick wireless devices
         if userDisconnected, let serial = ADBManager.activeDeviceSerial, ADBManager.isWirelessSerial(serial) {
             adbAvailable = false
             ADBManager.activeDeviceSerial = nil
         }
-        print("📱 DeviceManager: ADB available = \(adbAvailable), active = \(ADBManager.activeDeviceSerial ?? "nil")")
+        AppLogger.log("📱 [DeviceDetection] ADB available=\(adbAvailable), active=\(ADBManager.activeDeviceSerial ?? "nil")")
         
         // Determine connection type from the active serial
         let activeSerial = ADBManager.activeDeviceSerial
+        if let activeSerial, let port = Shell.serverPortBySerial[activeSerial] {
+            Shell.useDefaultServer = port == 5037
+        }
         let isWireless = adbAvailable && (activeSerial.map { ADBManager.isWirelessSerial($0) } ?? false)
         
         // Update the state on the main thread
         await MainActor.run {
+            guard self.detectionGeneration == generation, !Task.isCancelled else { return }
             // Update availableDevices atomically with isConnected to prevent
             // the UI from briefly seeing devices while isConnected is still false,
             // which causes the "Connection Blocked" screen to flash.
@@ -564,11 +722,8 @@ class DeviceManager: ObservableObject {
                         self.statusMessage = "Connected via WiFi"
                         // Traditional serials embed numeric IPs. Bonjour targets such as
                         // Android.local:45545 are resolved below via ADBManager.getWirelessIP().
-                        if let serial = activeSerial,
-                           serial.contains(":"),
-                           let ip = serial.components(separatedBy: ":").first,
-                           ip.range(of: #"^\d{1,3}(\.\d{1,3}){3}$"#, options: .regularExpression) != nil {
-                            self.lastWirelessIP = ip
+                        if let serial = activeSerial, let address = WirelessEndpoint.address(from: serial) {
+                            self.lastWirelessIP = address.host
                         } else {
                             self.lastWirelessIP = ""
                         }
@@ -583,7 +738,7 @@ class DeviceManager: ObservableObject {
 
                     
                     // task and silently kill the upload popup. It resets only on disconnect.
-                    print("📱 DeviceManager: Device connected (\(self.connectionType.rawValue))!")
+                    AppLogger.log("📱 [DeviceDetection] Device connected (\(self.connectionType.rawValue))!")
                     
                     // If the health monitor was reconnecting, dismiss the banner
                     // (detectDevice is called by the health monitor on reconnect success)
@@ -599,61 +754,60 @@ class DeviceManager: ObservableObject {
                 if !self.connectionHealthMonitor.isReconnecting {
                     self.connectionType = .none
                     self.deviceName = "No Device"
-                    self.statusMessage = "No device detected. Please connect your device."
+                    self.statusMessage = self.isWirelessReconnectHuntActive
+                        ? "Reconnecting to your device..." : "No device detected. Please connect your device."
                     self.isConnected = false
                     self.availableDevices = []
                     self.diagnosticsComplete = false
+                    self.initializedSerial = nil
+                    self.metadataTask?.cancel()
+                    self.diagnosticsTask?.cancel()
                     self.sdCardPath = nil
                     self.storageStats = [:]
                     // Only clear lastWirelessIP if no wireless device is available at all
                     if !allDevices.contains(where: { $0.isWireless }) {
                         self.lastWirelessIP = ""
                     }
-                    print("📱 DeviceManager: No device found")
+                    AppLogger.log(self.isWirelessReconnectHuntActive
+                        ? "📱 [DeviceDetection] Waiting for wireless recovery"
+                        : "📱 [DeviceDetection] No device found")
                 } else {
-                    print("📱 DeviceManager: Health monitor is reconnecting — keeping state for banner.")
+                    AppLogger.log("📱 [DeviceDetection] Health monitor is reconnecting — keeping state for banner.")
                 }
             }
             
-            // Detection is complete, hide the initial loading screen
-            self.isDetecting = false
+            // An empty snapshot during startup is provisional until the hunt
+            // finishes. Keep authorization prompts visible when action is needed.
+            let needsAuthorization = allDevices.contains { $0.serial == activeSerial && $0.status == "unauthorized" }
+            if self.isConnected || needsAuthorization { self.finishConnectionScan() }
         }
+        guard detectionGeneration == generation, !Task.isCancelled else { return }
 
         // If connected and authorized, fetch non-critical metadata concurrently so we don't block the UI
         let isAuthorized = allDevices.first(where: { $0.serial == ADBManager.activeDeviceSerial })?.status == "device"
+        if !isAuthorized {
+            initializedSerial = nil
+            metadataTask?.cancel()
+            diagnosticsTask?.cancel()
+        }
         if adbAvailable && isAuthorized {
-            Self.hasAttemptedWirelessReconnectThisLaunch = false
-            lastWirelessReconnectAttemptAt = nil
+            guard initializedSerial != activeSerial else { return }
+            initializedSerial = activeSerial
             
-            // ── FUSE Pre-warm (Samsung fix) ─────────────────────────────────────
-            // Samsung's FUSE filesystem can block `ls` on DCIM/Camera the first time
-            // after USB connect. Running a lightweight `ls` NOW (in background) wakes
-            // up the FUSE daemon so it's ready when the user navigates there.
-            // This runs immediately — no 10s delay — because it's a single cheap command.
-            Task.detached(priority: .utility) {
-                let adbPath = ADBManager.getADBPath()
-                guard !adbPath.isEmpty else { return }
-                
-                // Trigger media scanner FIRST — ensures MediaStore index is fresh
-                await ADBManager.triggerMediaScanForCommonPaths()
-                
-                // Touch DCIM/Camera with a quick ls to wake FUSE
-                let warmPaths = [
-                    "/storage/emulated/0/DCIM/Camera",
-                    "/storage/emulated/0/DCIM",
-                    "/storage/emulated/0/Pictures"
-                ]
-                for path in warmPaths {
-                    let escaped = path.replacingOccurrences(of: "'", with: "'\\''")
-                    _ = await Shell.runAsyncWithTimeout(
-                        adbPath,
-                        args: ADBManager.deviceArgs(["shell", "ls '\(escaped)' >/dev/null 2>&1"]),
-                        timeoutSeconds: 5.0
-                    )
+            // Warm shared storage once per transport, without recursive media scans.
+            if let serial = activeSerial, prewarmedSerials.insert(serial).inserted {
+                Task {
+                    let adbPath = ADBManager.getADBPath()
+                    guard !adbPath.isEmpty else { return }
+                    for path in ["/storage/emulated/0/DCIM/Camera", "/storage/emulated/0/DCIM", "/storage/emulated/0/Pictures"] {
+                        let escaped = FileNameHelper.escapeForSingleQuotedShell(path)
+                        _ = await Shell.runAsyncWithTimeout(adbPath,
+                            args: ["-s", serial, "shell", "ls '\(escaped)' >/dev/null 2>&1"],
+                            timeoutSeconds: 5)
+                    }
                 }
-                AppLogger.log("📱 [FUSE Pre-warm] Completed — DCIM/Camera/Pictures touched", level: .info)
             }
-            
+
             if DiagnosticsControl.isEnabled {
                 diagnosticsTask?.cancel()
                 diagnosticsComplete = false
@@ -673,35 +827,45 @@ class DeviceManager: ObservableObject {
                 diagnosticsComplete = false
             }
             
-            Task {
+            metadataTask?.cancel()
+            metadataTask = Task {
+                guard let target = activeSerial, !Task.isCancelled else { return }
                 if isWireless {
                     let currentIP = await MainActor.run { self.lastWirelessIP }
                     if currentIP.isEmpty, let resolvedIP = await ADBManager.getWirelessIP() {
+                        guard !Task.isCancelled, ADBManager.activeDeviceSerial == target else { return }
                         await MainActor.run { self.lastWirelessIP = resolvedIP }
                     }
                     
-                    if let target = ADBManager.activeDeviceSerial {
+                    if ADBManager.activeDeviceSerial == target {
                         // Resolve hardware serial for mDNS matching
                         let hwSerial = await ADBManager.getHardwareSerial(for: target)
                         
+                        guard !Task.isCancelled, ADBManager.activeDeviceSerial == target else { return }
                         if let hwSerial {
-                            var savedSerials = UserDefaults.standard.stringArray(forKey: "connectedWirelessSerials") ?? []
-                            if !savedSerials.contains(hwSerial) {
-                                savedSerials.append(hwSerial)
-                                UserDefaults.standard.set(savedSerials, forKey: "connectedWirelessSerials")
+                            // Discovery callbacks use this published snapshot. Keep
+                            // its identity in sync with the newly resolved cache so
+                            // an already connected IP transport isn't considered missing.
+                            if let index = self.availableDevices.firstIndex(where: { $0.serial == target }) {
+                                self.availableDevices[index].hardwareSerial = hwSerial
                             }
-                            
-                            let displayName = await MainActor.run { self.deviceName }
-                            if !displayName.isEmpty && displayName != "No Device" {
-                                var serialNames = UserDefaults.standard.dictionary(forKey: "wirelessDisplayNameBySerial") as? [String: String] ?? [:]
-                                serialNames[hwSerial] = displayName
-                                UserDefaults.standard.set(serialNames, forKey: "wirelessDisplayNameBySerial")
+                            ADBManager.rememberWirelessDevice(target: target, hardwareSerial: hwSerial,
+                                hostname: WirelessDiscovery.shared.endpoints.first { $0.target == target }?.hostname)
+                            let name = self.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !ADBManager.isForgottenWirelessDevice(hardwareSerial: hwSerial),
+                               !name.isEmpty, name != target, name != "No Device" {
+                                var names = UserDefaults.standard.dictionary(forKey: "wirelessDisplayNameBySerial") as? [String: String] ?? [:]
+                                names[hwSerial] = name
+                                UserDefaults.standard.set(names, forKey: "wirelessDisplayNameBySerial")
                             }
+                            self.updateWirelessDiscoverySummary()
                         }
                         
                         // ── Start event-driven wireless connection health monitor ──
                         let monitorIP = await MainActor.run { self.lastWirelessIP }
                         await MainActor.run {
+                            guard self.detectionGeneration == generation, !Task.isCancelled,
+                                  ADBManager.activeDeviceSerial == target else { return }
                             self.connectionHealthMonitor.startMonitoring(
                                 serial: target,
                                 ip: monitorIP,
@@ -734,6 +898,7 @@ class DeviceManager: ObservableObject {
         }
 
         diagnosticsComplete = false
+        initializedSerial = nil
         if isConnected {
             Task { await detectDevice() }
         }
@@ -742,13 +907,60 @@ class DeviceManager: ObservableObject {
     // MARK: - Device Switching
 
     func cancelWirelessReconnectHunt() {
+        wirelessHuntID = UUID()
         wirelessHuntTask?.cancel()
         wirelessHuntTask = nil
+        explicitlyConnectingSerial = nil
+        connectingWirelessSerials.removeAll()
+        hasFinishedWirelessSearch = true
+        // The cancelled task no longer owns cleanup after its ID changes.
+        // Finish here so opening a pairing sheet cannot latch the dashboard spinner.
+        finishConnectionScan()
+    }
+
+    /// Runs a fresh, user-visible connection attempt from the empty state.
+    /// Unlike periodic background detection, this keeps `isDetecting` true for
+    /// the complete wireless discovery window so the UI reflects the work.
+    func retryDeviceDetection() async {
+        AppLogger.log("📱 [DeviceDetection] User requested a connection retry.")
+        guard !AppProcessLifecycle.isTerminating, !Task.isCancelled else { return }
+
+        let previousHunt = wirelessHuntTask
+        cancelWirelessReconnectHunt()
+        beginConnectionScan()
+        let scanID = connectionScanID
+        if let previousHunt {
+            await previousHunt.value
+        }
+        guard connectionScanID == scanID, !Task.isCancelled else { return }
+
+        hasFinishedWirelessSearch = false
+        attemptedWirelessEndpoints.removeAll()
+        discoveredWirelessEndpoints.removeAll()
+        WirelessDiscovery.shared.refresh()
+        userDisconnected = false
+        ADBPairingBrowser.suppressAutoConnect = false
+
+        await detectDevice(showProgress: true)
+        guard connectionScanID == scanID, !Task.isCancelled else { return }
+
+        // detectDevice starts wireless discovery as a managed background task.
+        // Wait for that task so callers and accessibility state reflect the full retry.
+        if let activeHunt = wirelessHuntTask {
+            await activeHunt.value
+        }
+
+        if connectionScanID == scanID { settleConnectionScan() }
+        AppLogger.log("📱 [DeviceDetection] User retry finished. connected=\(isConnected), status='\(statusMessage)'")
     }
 
     /// Switch the active ADB device (e.g. from wireless -> USB or between two devices)
     /// and re-detect all state.
     func switchToDevice(serial: String) async {
+        connectionHealthMonitor.stopMonitoring()
+        metadataTask?.cancel()
+        initializedSerial = nil
+        cancelWirelessReconnectHunt()
         userDisconnected = false
         ADBPairingBrowser.suppressAutoConnect = false
         ADBManager.switchToDevice(serial: serial)
@@ -758,6 +970,10 @@ class DeviceManager: ObservableObject {
     /// Switch using an already listed device snapshot so the UI responds immediately.
     /// A full detect still runs in the background to refresh metadata and storage state.
     func switchToDevice(_ device: ADBManager.ConnectedDevice) {
+        connectionHealthMonitor.stopMonitoring()
+        metadataTask?.cancel()
+        initializedSerial = nil
+        cancelWirelessReconnectHunt()
         // User is explicitly switching — allow the new wireless device to be picked up
         userDisconnected = false
         ADBPairingBrowser.suppressAutoConnect = false
@@ -781,7 +997,20 @@ class DeviceManager: ObservableObject {
     func startMonitoring() {
         // ContentView can appear more than once during window/view lifecycle
         // changes. Keep the existing IOKit monitor instead of replacing it.
-        guard usbMonitor == nil else { return }
+        guard usbMonitor == nil, !AppProcessLifecycle.isTerminating else { return }
+        adbMonitor.onChange = { [weak self] in
+            guard let self else { return }
+            Task { await self.detectDevice() }
+        }
+        adbMonitor.start()
+        WirelessDiscovery.shared.onChange = { [weak self] in
+            guard let self else { return }
+            self.updateWirelessDiscoverySummary()
+            self.startWirelessReconnectIfNeeded(connectedDevices: self.availableDevices)
+        }
+        WirelessDiscovery.shared.start()
+        updateWirelessDiscoverySummary()
+        startWirelessReconnectIfNeeded(connectedDevices: availableDevices)
 
         // ── Wire up ConnectionHealthMonitor callbacks ──
         connectionHealthMonitor.onReconnected = { [weak self] in
@@ -792,8 +1021,6 @@ class DeviceManager: ObservableObject {
                 ADBManager.switchToDevice(serial: newSerial)
             }
             Task {
-                // Give the ADB server a moment to register the device in `adb devices`
-                try? await Task.sleep(nanoseconds: 500_000_000) // 500ms
                 await self.detectDevice()
             }
         }
@@ -811,15 +1038,11 @@ class DeviceManager: ObservableObject {
         monitor.onDeviceAdded = { [weak self] in
             guard let self else { return }
             guard !self.isTransferActive else {
-                print("📱 DeviceManager: USB added event ignored during active transfer")
+                self.pendingUSBEvent = true
                 return
             }
-            Task {
-                // Cancel any running wireless hunt or stale diagnostics from prior disconnect
-                self.cancelWirelessReconnectHunt()
-                self.diagnosticsTask?.cancel()
-                self.diagnosticsTask = nil
-                
+            self.usbDetectionTask?.cancel()
+            self.usbDetectionTask = Task {
                 await MainActor.run {
                     self.preferUSBUntil = Date().addingTimeInterval(6.0)
                 }
@@ -829,6 +1052,7 @@ class DeviceManager: ObservableObject {
                 
                 var attemptedUSBTransportRecovery = false
                 for _ in 1...4 {
+                    guard !Task.isCancelled else { return }
                     let connected = await MainActor.run { self.isConnected }
                     let hasUSB = await MainActor.run {
                         self.availableDevices.contains(where: { !$0.isWireless })
@@ -864,14 +1088,10 @@ class DeviceManager: ObservableObject {
         monitor.onDeviceRemoved = { [weak self] in
             guard let self else { return }
             guard !self.isTransferActive else {
-                print("📱 DeviceManager: USB removed event ignored during active transfer")
+                self.pendingUSBEvent = true
                 return
             }
             Task {
-                // Cancel stale diagnostics so they don't query a disconnected serial
-                self.diagnosticsTask?.cancel()
-                self.diagnosticsTask = nil
-                
                 let wasUSB = await MainActor.run {
                     self.isConnected && self.connectionType == .usb
                 }
@@ -881,15 +1101,21 @@ class DeviceManager: ObservableObject {
                     // Quick `adb devices` check to confirm our Android device is actually gone.
                     let adbPath = ADBManager.getADBPath()
                     let activeSerial = ADBManager.activeDeviceSerial
-                    let (_, devOutput, _) = await Shell.runAsyncWithTimeout(
+                    let (code, devOutput, _) = await Shell.runAsyncWithTimeout(
                         adbPath, args: ["devices"], timeoutSeconds: 2.0
                     )
-                    let stillListed = activeSerial != nil && devOutput.contains(activeSerial!)
+                    // A failed query after an unrelated accessory is removed is
+                    // not evidence that the phone disconnected.
+                    guard code == 0, ADBManager.activeDeviceSerial == activeSerial else { return }
+                    let stillListed = devOutput.split(separator: "\n").contains { line in
+                        let fields = line.split(whereSeparator: { $0.isWhitespace })
+                        return fields.count >= 2 && String(fields[0]) == activeSerial && fields[1] == "device"
+                    }
                     
                     if !stillListed {
                         // Preserve wireless entries — only remove USB device from the list
                         let wirelessDevices = await MainActor.run {
-                            self.availableDevices.filter { $0.isWireless }
+                            self.availableDevices.filter { $0.isWireless && $0.status == "device" }
                         }
                         
                         if wirelessDevices.isEmpty {
@@ -921,7 +1147,6 @@ class DeviceManager: ObservableObject {
                 }
                 
                 // Full detection for cleanup and state refresh
-                try? await Task.sleep(nanoseconds: 300_000_000)
                 await self.detectDevice()
             }
         }
@@ -932,6 +1157,38 @@ class DeviceManager: ObservableObject {
     }
 
     func stopMonitoring() {
+        detectionGeneration = UUID()
+        detectionTask?.cancel()
+        detectionTask = nil
+        detectionTaskID = UUID()
+        isDetectionInProgress = false
+        recognizedRefreshID = UUID()
+        recognizedRefreshTask?.cancel()
+        recognizedRefreshTask = nil
+        isRefreshingRecognizedDevices = false
+        recognizedWirelessDevices = []
+        recognizedConnectionErrors.removeAll()
+        adbMonitor.stop()
+        adbMonitor.onChange = nil
+        usbDetectionTask?.cancel()
+        usbDetectionTask = nil
+        initializedSerial = nil
+        cancelWirelessReconnectHunt()
+        passiveDiscoveryTask?.cancel()
+        passiveDiscoveryTask = nil
+        metadataTask?.cancel()
+        metadataTask = nil
+        diagnosticsTask?.cancel()
+        diagnosticsTask = nil
+        pendingDetection = false
+        pendingDetectionShowsProgress = false
+        pendingUSBEvent = false
+        connectionHealthMonitor.stopMonitoring()
+        connectionHealthMonitor.onReconnected = nil
+        connectionHealthMonitor.onDisconnected = nil
+        WirelessDiscovery.shared.onChange = nil
+        usbMonitor?.onDeviceAdded = nil
+        usbMonitor?.onDeviceRemoved = nil
         usbMonitor?.stop()
         usbMonitor = nil
     }
@@ -943,18 +1200,20 @@ class DeviceManager: ObservableObject {
     /// distinct from "emulated", "self", and "sdcard" which are internal aliases.
     func detectSDCard() async {
         let adbPath = ADBManager.getADBPath()
-        guard !adbPath.isEmpty else { return }
+        guard !adbPath.isEmpty, let serial = ADBManager.activeDeviceSerial else { return }
 
-        let (_, output, _) = await Shell.runAsync(
+        let (code, output, _) = await Shell.runAsyncWithTimeout(
             adbPath,
-            args: ADBManager.deviceArgs(["shell", "ls", "/storage/"])
+            args: ["-s", serial, "shell", "ls", "-1", "/storage/"], timeoutSeconds: 5
         )
+        guard !Task.isCancelled, ADBManager.activeDeviceSerial == serial else { return }
 
         let systemVolumes: Set<String> = ["emulated", "self", "sdcard", ""]
         let sdUUID = output
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !systemVolumes.contains($0) && !$0.isEmpty }
+            .first { code == 0 && !systemVolumes.contains($0)
+                && $0.range(of: "^[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}$", options: .regularExpression) != nil }
 
         let detectedPath: String? = sdUUID.map { "/storage/\($0)" }
 
@@ -981,7 +1240,7 @@ class DeviceManager: ObservableObject {
 
         async let internalFetch = Shell.runAsync(
             adbPath,
-            args: ADBManager.deviceArgs(["shell", "df", "-k", "/storage/emulated/0"])
+            args: ADBManager.deviceArgs(["shell", "df", "-k", internalStoragePath])
         )
         async let sdFetch: (Int32, String, String)? = {
             guard let sdPath = await self.sdCardPath else { return nil }
@@ -994,7 +1253,8 @@ class DeviceManager: ObservableObject {
         var newStats: [String: StorageInfo] = [:]
 
         if let info = parseDfOutput(internalOut) {
-            newStats["/storage/emulated/0"] = info
+            newStats[internalStoragePath] = info
+            newStats["/storage/emulated/0"] = info // Device information views use this key.
         }
         if let (_, sdOut, _) = sdResult, let sdPath = sdCardPath,
            let info = parseDfOutput(sdOut) {
@@ -1096,12 +1356,6 @@ class DeviceManager: ObservableObject {
             await MainActor.run {
                 self.lastWirelessIP = ip
             }
-            // Persist for reconnection on next app launch.
-            // Save just the IP — connect port rotates when wireless debugging is toggled.
-            var saved = UserDefaults.standard.stringArray(forKey: "connectedWirelessDevices") ?? []
-            if !saved.contains(ip) { saved.append(ip) }
-            UserDefaults.standard.set(saved, forKey: "connectedWirelessDevices")
-            Self.saveWirelessReconnectTarget(ip: ip, connectedTarget: connectedTarget)
             // Re-detect to update all state properly
             await detectDevice()
             return (true, "Connected wirelessly to \(hostname ?? ip)")
@@ -1117,6 +1371,7 @@ class DeviceManager: ObservableObject {
     /// Connect to a previously paired device.
     /// Pass `hostname` (e.g. "adb-XXXX.local") when available for ADB 37+ stability.
     func connectWirelessly(ip: String, port: String = "5555", hostname: String? = nil) async -> (Bool, String) {
+        cancelWirelessReconnectHunt()
         ADBPairingBrowser.suppressAutoConnect = false
         await MainActor.run {
             self.isDetecting = true
@@ -1135,12 +1390,6 @@ class DeviceManager: ObservableObject {
             await MainActor.run {
                 self.lastWirelessIP = ip
             }
-            // Persist for reconnection on next app launch (add to array)
-            // Save just the IP — ports change on every wireless debugging toggle
-            var saved = UserDefaults.standard.stringArray(forKey: "connectedWirelessDevices") ?? []
-            if !saved.contains(ip) { saved.append(ip) }
-            UserDefaults.standard.set(saved, forKey: "connectedWirelessDevices")
-            Self.saveWirelessReconnectTarget(ip: ip, connectedTarget: connectedTarget)
             await detectDevice()
             return (true, message)
         } else {
@@ -1173,11 +1422,16 @@ class DeviceManager: ObservableObject {
     /// Disconnects the currently active wireless device only.
     /// Other connected devices (USB or additional WiFi) are left intact.
     func disconnectWireless() async {
+        cancelWirelessReconnectHunt()
+        metadataTask?.cancel()
+        userDisconnected = true
+        ADBPairingBrowser.suppressAutoConnect = true
         // Stop health monitor — this is an intentional disconnect, not a transient one.
         connectionHealthMonitor.stopMonitoring()
         
         let activeSerial = ADBManager.activeDeviceSerial
-        let activeIP = await MainActor.run { self.lastWirelessIP }
+        let hardwareSerial = availableDevices.first { $0.serial == activeSerial }?.derivedHardwareSerial
+            ?? ADBManager.rememberedWirelessDevices.first { $0.target == activeSerial }?.hardwareSerial
 
         // Disconnect only the active wireless ADB connection using its exact serial.
         // Works for both IP:port ("192.168.1.5:38101") and mDNS ("adb-XXX._adb-tls-connect._tcp") serials.
@@ -1191,15 +1445,7 @@ class DeviceManager: ObservableObject {
         }
 
         // Clear only this device's saved reconnect data
-        if !activeIP.isEmpty {
-            Self.clearSavedWirelessEndpoint(for: activeIP)
-        }
-        if let serial = activeSerial {
-            var serials = UserDefaults.standard.stringArray(forKey: "connectedWirelessSerials") ?? []
-            serials.removeAll { $0 == serial }
-            UserDefaults.standard.set(serials, forKey: "connectedWirelessSerials")
-        }
-
+        if let hardwareSerial { ADBManager.forgetWirelessDevice(hardwareSerial: hardwareSerial) }
         // Only block wireless auto-reconnect if no other wireless devices remain.
         // Otherwise detectDevice's userDisconnected guard would kill them too.
         let remaining = await ADBManager.listAllConnectedDevices()
@@ -1207,6 +1453,8 @@ class DeviceManager: ObservableObject {
 
         await MainActor.run {
             if otherWirelessStillConnected {
+                self.userDisconnected = false
+                ADBPairingBrowser.suppressAutoConnect = false
                 // Another wireless device is still connected — don't block it
                 self.lastWirelessIP = ""
             } else {
@@ -1239,21 +1487,99 @@ class DeviceManager: ObservableObject {
             )
         }
         
-        // Convert the UnifiedFile callback to an ADBFile callback for ADBManager
+        // Keep direct file I/O on the accessible mount even when MediaStore
+        // returns canonical paths that the debugging shell cannot use.
+        let storagePath = internalStoragePath
+        func unified(_ file: ADBFile) -> UnifiedFile {
+            UnifiedFile(name: file.name, path: AndroidStorageAccess.path(file.path, through: storagePath),
+                        isDirectory: file.isDirectory, size: file.size, modificationDate: file.modificationDate)
+        }
         let adbCallback: (([ADBFile]) -> Void)? = onPageLoaded.map { callback in
             return { adbFiles in
-                callback(adbFiles.map { UnifiedFile(from: $0) })
+                callback(adbFiles.map(unified))
             }
         }
         
         let adbFiles = try await ADBManager.listFiles(path: path, onPageLoaded: adbCallback)
-        return adbFiles.map { UnifiedFile(from: $0) }
+        return adbFiles.map(unified)
     }
     
-    /// Storage root of the selected device user (the owner unless another user
-    /// was detected as browsable and selected; see DeviceUsers).
+    /// Storage root of the selected device user: the owner, or another user
+    /// detected as browsable and selected (see DeviceUsers). For the phone's
+    /// current user it is the mount AndroidStorageAccess found reachable.
     func getRealStoragePath() async -> String {
-        await MainActor.run { DeviceUsers.shared.activeStorageRoot }
+        guard let serial = ADBManager.activeDeviceSerial else { return DeviceUsers.shared.activeStorageRoot }
+        do {
+            let storage = try await AndroidStorageAccess(run: storageRunner(for: serial)).resolveWhenReady()
+            guard !Task.isCancelled, isConnected, ADBManager.activeDeviceSerial == serial else {
+                return DeviceUsers.shared.activeStorageRoot
+            }
+            internalStoragePath = storage.path
+            DeviceUsers.shared.setResolvedStorage(storage)
+            AppLogger.log("📂 [StorageAccess] Accessible storage: \(storage.path), Android user: \(storage.userID)")
+        } catch {
+            guard !Task.isCancelled, ADBManager.activeDeviceSerial == serial else { return DeviceUsers.shared.activeStorageRoot }
+            internalStoragePath = "/storage/emulated/0"
+            DeviceUsers.shared.setResolvedStorage(nil)
+            AppLogger.log("📂 [StorageAccess] Storage discovery failed: \(error.localizedDescription)", level: .warning)
+        }
+        return DeviceUsers.shared.activeStorageRoot
+    }
+
+    private func storageRunner(for serial: String) -> AndroidStorageAccess.Runner {
+        if storageDiagnosticSerial != serial {
+            storageDiagnosticSerial = serial
+            storageDiagnosticLog = StorageDiagnosticLog()
+        }
+        let log = storageDiagnosticLog
+        let adbPath = ADBManager.getADBPath()
+        let port = Shell.serverPortBySerial[serial] ?? (Shell.useDefaultServer ? 5037 : Shell.appADBServerPort)
+        return { command in
+            let result = await Shell.runAsyncWithTimeout(adbPath,
+                args: ["-P", String(port), "-s", serial, "shell", command], timeoutSeconds: 5,
+                environment: Shell.serverEnvironment(port: port))
+            await log.record(command, result: result)
+            return result
+        }
+    }
+
+    func repairStorageAccess() async throws -> String {
+        guard isConnected, let serial = ADBManager.activeDeviceSerial, !isRepairingStorage else {
+            throw AndroidStorageAccess.Failure.unavailable
+        }
+        isRepairingStorage = true
+        defer { isRepairingStorage = false }
+        let storage = try await AndroidStorageAccess(run: storageRunner(for: serial)).repair()
+        guard !Task.isCancelled, isConnected, ADBManager.activeDeviceSerial == serial else {
+            throw CancellationError()
+        }
+        internalStoragePath = storage.path
+        DeviceUsers.shared.setResolvedStorage(storage)
+        AppLogger.log("📂 [StorageAccess] File access recovered at \(storage.path)")
+        return storage.path
+    }
+
+    /// Available even with general logging disabled, and does not include directory contents.
+    func storageDiagnosticReport() async -> String {
+        guard let serial = ADBManager.activeDeviceSerial else { return "No device connected." }
+        let run = storageRunner(for: serial)
+        let log = storageDiagnosticLog
+        let storagePath = internalStoragePath
+        for command in ["getprop ro.product.model", "getprop ro.build.display.id", "getprop ro.build.version.sdk",
+                        "getprop sys.boot_completed", "getprop sys.user.0.ce_available",
+                        "getprop persist.sys.fuse", "getprop persist.sys.sdcardfs", "getprop ro.sys.sdcardfs",
+                        "getenforce", "id", "am get-current-user",
+                        "ls -ld /storage /storage/emulated /storage/emulated/0 /sdcard /storage/self/primary",
+                        "ls -ld /mnt/runtime /mnt/runtime/write /mnt/runtime/full /mnt/runtime/read /mnt/runtime/default /mnt/user/0/primary /mnt/user/0/emulated/0",
+                        "stat -c '%a|%u|%g|%n' /storage/emulated/0 /mnt/runtime/write/emulated/0 /mnt/runtime/full/emulated/0 /mnt/runtime/read/emulated/0 /mnt/runtime/default/emulated/0",
+                        "awk '$5 ~ \"^/(storage|mnt/(runtime|user))(/|$)\" {print}' /proc/self/mountinfo",
+                        "appops get --uid com.android.shell MANAGE_EXTERNAL_STORAGE",
+                        "appops get --uid com.android.shell LEGACY_STORAGE"] {
+            guard !Task.isCancelled else { break }
+            _ = await run(command)
+        }
+        let details = await log.report()
+        return "AndroidFileSync storage diagnostics\nStorage compatibility revision: 2\n\(AppCodeSigning.diagnosticDescription)\nStorage path: \(storagePath)\n\n\(details)\n"
     }
     
     /// Queries default port 5037 to check if there is a physical USB device occupied by another server.
